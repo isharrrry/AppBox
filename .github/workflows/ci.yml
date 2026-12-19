@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: 40-build/10-apphub/pyproject.toml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: 40-build/10-apphub/web/package-lock.json
+
+      - name: Install Python package
+        working-directory: 40-build/10-apphub
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Install web dependencies
+        working-directory: 40-build/10-apphub/web
+        run: npm ci
+
+      - name: Build official plugins
+        working-directory: 40-build/10-apphub
+        run: node tools/build_plugins.mjs
+
+      - name: Typecheck plugins
+        working-directory: 40-build/10-apphub
+        run: python tools/typecheck_plugins.py
+
+      - name: Backend tests
+        working-directory: 40-build/10-apphub
+        run: python -m pytest -p no:warnings
+
+      - name: Frontend tests
+        working-directory: 40-build/10-apphub/web
+        run: npx vitest run
+
+      - name: Frontend build
+        working-directory: 40-build/10-apphub/web
+        run: npm run build
+
+      - name: Build release artifacts
+        working-directory: 40-build/10-apphub
+        run: python tools/build_release.py --skip-plugins --skip-web
+
+      - name: Verify wheel and CLI
+        working-directory: 40-build/10-apphub
+        run: python tools/verify_release.py
+
+      - name: Check documentation links
+        run: python 30-design/checks/check_doc_links.py
+
+      - name: Browser E2E (when Chrome/Chromium is available)
+        working-directory: 40-build/10-apphub
+        run: |
+          if [ -x /usr/bin/google-chrome ] || [ -x /usr/bin/chromium ] || [ -x /usr/bin/chromium-browser ]; then
+            node tools/ui_e2e_check.mjs
+          else
+            echo "未发现本机 Chrome/Chromium，跳过浏览器 E2E"
+          fi

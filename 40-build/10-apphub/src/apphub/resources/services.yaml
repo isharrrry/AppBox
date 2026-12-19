@@ -1,0 +1,35 @@
+# apphub 默认服务清单模板（通用示例，可直接改成自己的项目条目）。
+#
+# 路径相对“项目根”（默认取运行 home 或 APPHUB_REPO）；命令由当前平台 shell 执行：
+#   Windows → cmd /c "<cmd>"      Linux/macOS → /bin/sh -lc "<cmd>"
+#
+# 一条「条目」= 界面上的一行；modes 是它的启动方式（互斥，同一时刻只跑一种）。
+
+tick_interval_s: 3
+
+# 资源上报默认关闭：enabled=false 时一个字节都不发。
+resource_report:
+  enabled: false
+  url: http://127.0.0.1:8008/api/resources/heartbeat
+  token: ""
+  node_id: ""            # 空 = 用主机名
+  role: 部署中枢          # 最多 32 字符
+  interval_s: 10
+  include_services: true
+
+services:
+  - id: demo-web
+    label: 示例静态站点
+    group: 示例
+    note: 使用 Python 自带静态服务器演示条目管理；替换为自己的命令即可。
+    watchdog: false
+    interval_s: 5
+    startup_timeout_s: 30
+    default_mode: http
+    modes:
+      http:
+        label: Python 静态服务器（8080）
+        cwd: .
+        cmd: python -m http.server 8080 --bind 127.0.0.1
+        ports: [8080]
+        url: http://127.0.0.1:8080

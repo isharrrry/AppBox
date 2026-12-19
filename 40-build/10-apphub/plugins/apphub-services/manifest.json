@@ -1,0 +1,548 @@
+{
+  "schema": 1,
+  "id": "apphub-services",
+  "name": "服务和进程",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": [
+    "process.manage",
+    "process.kill-any",
+    "fs.host-read",
+    "fs.host-write"
+  ],
+  "entries": {
+    "python": "py/apphub_services_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/",
+        "label": "服务",
+        "icon": "layers",
+        "order": 0
+      },
+      {
+        "path": "/ports",
+        "label": "进程",
+        "icon": "pulse",
+        "order": 20
+      }
+    ],
+    "routes": [
+      {
+        "path": "/",
+        "title": "服务",
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      },
+      {
+        "path": "/ports",
+        "title": "进程",
+        "keywords": [
+          "端口",
+          "端口占用"
+        ],
+        "mode": "component",
+        "componentExport": "Ports",
+        "keepAlive": true
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "apphub-services",
+        "title": "服务和进程",
+        "icon": "layers",
+        "order": 10,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "tick_interval_s": {
+              "type": "number",
+              "min": 1,
+              "max": 60,
+              "label": "后端巡检周期（秒）"
+            },
+            "log_keep_days": {
+              "type": "integer",
+              "default": 0,
+              "min": 0,
+              "label": "日志保留天数"
+            },
+            "port_labels": {
+              "type": "array",
+              "default": [
+                {
+                  "match": "22",
+                  "name": "SSH 远程登录"
+                },
+                {
+                  "match": "80",
+                  "name": "HTTP 网站服务"
+                },
+                {
+                  "match": "135",
+                  "name": "Windows RPC"
+                },
+                {
+                  "match": "139",
+                  "name": "Windows 网络共享"
+                },
+                {
+                  "match": "443",
+                  "name": "HTTPS 网站服务"
+                },
+                {
+                  "match": "445",
+                  "name": "Windows 文件共享"
+                },
+                {
+                  "match": "1433",
+                  "name": "SQL Server 数据库"
+                },
+                {
+                  "match": "1521",
+                  "name": "Oracle 数据库"
+                },
+                {
+                  "match": "3000",
+                  "name": "Node.js 开发服务"
+                },
+                {
+                  "match": "3306",
+                  "name": "MySQL 数据库"
+                },
+                {
+                  "match": "3389",
+                  "name": "Windows 远程桌面"
+                },
+                {
+                  "match": "4200",
+                  "name": "Angular 开发服务"
+                },
+                {
+                  "match": "5040",
+                  "name": "Windows 系统服务"
+                },
+                {
+                  "match": "5173",
+                  "name": "Vite 开发服务"
+                },
+                {
+                  "match": "5432",
+                  "name": "PostgreSQL 数据库"
+                },
+                {
+                  "match": "6379",
+                  "name": "Redis 缓存"
+                },
+                {
+                  "match": "7680",
+                  "name": "Windows 交付优化"
+                },
+                {
+                  "match": "8000",
+                  "name": "Python 开发服务"
+                },
+                {
+                  "match": "8080",
+                  "name": "备用 Web 服务"
+                },
+                {
+                  "match": "8443",
+                  "name": "备用 HTTPS 服务"
+                },
+                {
+                  "match": "8888",
+                  "name": "Jupyter 笔记本"
+                },
+                {
+                  "match": "9090",
+                  "name": "Prometheus 监控"
+                },
+                {
+                  "match": "27017",
+                  "name": "MongoDB 数据库"
+                },
+                {
+                  "match": "49152-65535",
+                  "name": "Windows 动态端口段"
+                }
+              ],
+              "label": "端口来源标签"
+            },
+            "process_labels": {
+              "type": "array",
+              "default": [
+                {
+                  "match": "system",
+                  "name": "Windows 系统进程"
+                },
+                {
+                  "match": "smss.exe",
+                  "name": "Windows 会话管理"
+                },
+                {
+                  "match": "csrss.exe",
+                  "name": "Windows 客户端/服务运行时"
+                },
+                {
+                  "match": "wininit.exe",
+                  "name": "Windows 初始化"
+                },
+                {
+                  "match": "winlogon.exe",
+                  "name": "Windows 登录"
+                },
+                {
+                  "match": "services.exe",
+                  "name": "Windows 服务控制管理器"
+                },
+                {
+                  "match": "lsass.exe",
+                  "name": "Windows 安全认证"
+                },
+                {
+                  "match": "svchost.exe",
+                  "name": "Windows 服务宿主"
+                },
+                {
+                  "match": "spoolsv.exe",
+                  "name": "Windows 打印后台"
+                },
+                {
+                  "match": "explorer.exe",
+                  "name": "Windows 资源管理器"
+                },
+                {
+                  "match": "dwm.exe",
+                  "name": "桌面窗口管理器"
+                },
+                {
+                  "match": "taskhostw.exe",
+                  "name": "Windows 任务宿主"
+                },
+                {
+                  "match": "runtimebroker.exe",
+                  "name": "Windows 运行时中转"
+                },
+                {
+                  "match": "searchindexer.exe",
+                  "name": "Windows 搜索索引"
+                },
+                {
+                  "match": "sihost.exe",
+                  "name": "Windows 外壳基础结构"
+                },
+                {
+                  "match": "fontdrvhost.exe",
+                  "name": "Windows 字体驱动宿主"
+                },
+                {
+                  "match": "audiodg.exe",
+                  "name": "Windows 音频设备"
+                },
+                {
+                  "match": "msmpeng.exe",
+                  "name": "Windows Defender"
+                },
+                {
+                  "match": "360tray.exe",
+                  "name": "360 安全卫士"
+                },
+                {
+                  "match": "360sd.exe",
+                  "name": "360 杀毒"
+                },
+                {
+                  "match": "qqpctray.exe",
+                  "name": "腾讯电脑管家"
+                },
+                {
+                  "match": "hipstray.exe",
+                  "name": "火绒安全"
+                },
+                {
+                  "match": "hipsdaemon.exe",
+                  "name": "火绒安全服务"
+                },
+                {
+                  "match": "sunloginclient.exe",
+                  "name": "向日葵远程控制"
+                },
+                {
+                  "match": "sunloginremote.exe",
+                  "name": "向日葵远程控制"
+                },
+                {
+                  "match": "todesk.exe",
+                  "name": "ToDesk 远程控制"
+                },
+                {
+                  "match": "anydesk.exe",
+                  "name": "AnyDesk 远程控制"
+                },
+                {
+                  "match": "rustdesk.exe",
+                  "name": "RustDesk 远程控制"
+                },
+                {
+                  "match": "teamviewer.exe",
+                  "name": "TeamViewer 远程控制"
+                },
+                {
+                  "match": "mstsc.exe",
+                  "name": "Windows 远程桌面客户端"
+                },
+                {
+                  "match": "clash-win64.exe",
+                  "name": "Clash 代理内核"
+                },
+                {
+                  "match": "clash.exe",
+                  "name": "Clash 代理内核"
+                },
+                {
+                  "match": "clash for windows.exe",
+                  "name": "Clash for Windows"
+                },
+                {
+                  "match": "mihomo.exe",
+                  "name": "Clash Meta 内核"
+                },
+                {
+                  "match": "v2ray.exe",
+                  "name": "V2Ray 代理"
+                },
+                {
+                  "match": "xray.exe",
+                  "name": "Xray 代理"
+                },
+                {
+                  "match": "sing-box.exe",
+                  "name": "sing-box 代理"
+                },
+                {
+                  "match": "zerotier-one_x64.exe",
+                  "name": "ZeroTier 虚拟组网"
+                },
+                {
+                  "match": "zerotier-one.exe",
+                  "name": "ZeroTier 虚拟组网"
+                },
+                {
+                  "match": "tailscale.exe",
+                  "name": "Tailscale 虚拟组网"
+                },
+                {
+                  "match": "tailscaled.exe",
+                  "name": "Tailscale 虚拟组网"
+                },
+                {
+                  "match": "frpc.exe",
+                  "name": "frp 内网穿透（客户端）"
+                },
+                {
+                  "match": "frps.exe",
+                  "name": "frp 内网穿透（服务端）"
+                },
+                {
+                  "match": "wireguard.exe",
+                  "name": "WireGuard VPN"
+                },
+                {
+                  "match": "node.exe",
+                  "name": "Node.js 运行时"
+                },
+                {
+                  "match": "python.exe",
+                  "name": "Python 运行时"
+                },
+                {
+                  "match": "pythonw.exe",
+                  "name": "Python 运行时"
+                },
+                {
+                  "match": "java.exe",
+                  "name": "Java 运行时"
+                },
+                {
+                  "match": "javaw.exe",
+                  "name": "Java 运行时"
+                },
+                {
+                  "match": "dotnet.exe",
+                  "name": ".NET 运行时"
+                },
+                {
+                  "match": "go.exe",
+                  "name": "Go 工具链"
+                },
+                {
+                  "match": "cargo.exe",
+                  "name": "Rust 工具链"
+                },
+                {
+                  "match": "git.exe",
+                  "name": "Git"
+                },
+                {
+                  "match": "code.exe",
+                  "name": "Visual Studio Code"
+                },
+                {
+                  "match": "msedge.exe",
+                  "name": "Edge 浏览器"
+                },
+                {
+                  "match": "chrome.exe",
+                  "name": "Chrome 浏览器"
+                },
+                {
+                  "match": "firefox.exe",
+                  "name": "Firefox 浏览器"
+                },
+                {
+                  "match": "nginx.exe",
+                  "name": "Nginx"
+                },
+                {
+                  "match": "httpd.exe",
+                  "name": "Apache HTTP"
+                },
+                {
+                  "match": "php-cgi.exe",
+                  "name": "PHP"
+                },
+                {
+                  "match": "postgres.exe",
+                  "name": "PostgreSQL"
+                },
+                {
+                  "match": "mysqld.exe",
+                  "name": "MySQL"
+                },
+                {
+                  "match": "memurai.exe",
+                  "name": "Memurai（Redis 兼容）"
+                },
+                {
+                  "match": "redis-server.exe",
+                  "name": "Redis"
+                },
+                {
+                  "match": "mongod.exe",
+                  "name": "MongoDB"
+                },
+                {
+                  "match": "sqlservr.exe",
+                  "name": "SQL Server"
+                },
+                {
+                  "match": "elasticsearch.exe",
+                  "name": "Elasticsearch"
+                },
+                {
+                  "match": "rabbitmq-server.exe",
+                  "name": "RabbitMQ"
+                },
+                {
+                  "match": "docker.exe",
+                  "name": "Docker CLI"
+                },
+                {
+                  "match": "dockerd.exe",
+                  "name": "Docker 引擎"
+                },
+                {
+                  "match": "com.docker.backend.exe",
+                  "name": "Docker Desktop"
+                },
+                {
+                  "match": "vmmem.exe",
+                  "name": "虚拟机内存进程"
+                },
+                {
+                  "match": "jhi_service.exe",
+                  "name": "Intel 管理引擎（AMT）"
+                },
+                {
+                  "match": "lms.exe",
+                  "name": "Intel 本地管理服务"
+                },
+                {
+                  "match": "sshd.exe",
+                  "name": "OpenSSH 服务端"
+                }
+              ],
+              "label": "进程名标签"
+            },
+            "ui_poll_s": {
+              "type": "integer",
+              "default": 2,
+              "min": 1,
+              "max": 30,
+              "label": "界面刷新周期（秒）"
+            }
+          }
+        }
+      }
+    ],
+    "slots": [
+      {
+        "slot": "shell.topbar.status",
+        "mode": "append",
+        "priority": 10,
+        "entryMode": "component",
+        "componentExport": "TopbarStatus"
+      },
+      {
+        "slot": "shell.topbar.actions",
+        "mode": "append",
+        "priority": 20,
+        "entryMode": "component",
+        "componentExport": "TopbarActions"
+      }
+    ],
+    "capabilities": [
+      {
+        "object": "service",
+        "action": "list",
+        "title": "列出服务条目",
+        "description": "列出受管服务条目的运行状态、端口占用与清单告警",
+        "dangerous": false
+      },
+      {
+        "object": "service",
+        "action": "start",
+        "title": "启动服务",
+        "description": "启动指定服务条目，可指定启动方式或强制占用声明端口",
+        "dangerous": false
+      },
+      {
+        "object": "service",
+        "action": "stop",
+        "title": "停止服务",
+        "description": "停止指定服务条目并结束其进程树",
+        "dangerous": false
+      },
+      {
+        "object": "service",
+        "action": "logs",
+        "title": "读取服务日志",
+        "description": "读取指定服务条目最近的日志（行数夹紧到 10~5000）",
+        "dangerous": false
+      },
+      {
+        "object": "port",
+        "action": "list",
+        "title": "列出监听端口",
+        "description": "列出本机监听端口及其来源归属（受管条目/端口标签/进程标签）",
+        "dangerous": false
+      }
+    ]
+  }
+}

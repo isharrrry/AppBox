@@ -1,0 +1,230 @@
+/* ============================================================================
+   tokens.css：apphub 控制台前端设计令牌（唯一来源）
+   使用方：壳与各插件前端（Vue 3 + Element Plus）以及无头浏览器验收脚本。
+
+   为什么集中一份：
+   1) 双主题（浅色默认、深色可切）是硬要求。颜色散落到各插件后必然漂移。
+   2) 状态语义（正常/告警/故障/离线）在各屏保持一致，变量是唯一锚点。
+   3) 各插件只引用、不复制；Vue 由 Vite 打包。
+
+   层面划分（决定视觉重心的是这一组，不是任何单个颜色）：
+     --frame   侧栏 + 顶栏共用的色调，形成 L 形框
+     --sheet   工作纸，纯白
+     --raised  纸面上的浅底区块（不叠边框，靠色调一步分开）
+     --card    需要边界的卡片（1px 边，与 sheet 同色系，绝不比 sheet 重）
+   ========================================================================== */
+
+:root {
+  /* ---- 框架与纸面 ------------------------------------------------------ */
+  /* frame 取蓝灰而非中性灰：这是观测类工具，蓝灰与「仪表台」同族，
+     同时比中性灰更能把白色纸面推出来。这一步就是方向表里的「face」。 */
+  --frame:        #f2f5f7;
+  --sheet:        #ffffff;
+  --raised:       #f6f8f9;
+  --active:       #e7ecee;
+
+  /* ---- 线 -------------------------------------------------------------- */
+  /* 三级线：卡片边、行分隔、控件边。卡片边绝不能比 sheet 边重，
+     否则读起来像「每个卡片都是独立窗口」。 */
+  --border:       #e4e9eb;   /* 卡片、面板边 */
+  --rule:         #eff2f3;   /* 表格行分隔 */
+  --control:      #cbd1d4;   /* 输入框、下拉框边 */
+
+  /* ---- 文字三档 -------------------------------------------------------- */
+  /* 三档都必须 ≥ 4.5:1（含 placeholder）。灰过头会显得界面没做完。 */
+  --text:         #14171a;
+  --muted:        #5b6166;
+  --faint:        #6b7175;
+
+  /* ---- 主色 ------------------------------------------------------------ */
+  /* 主色预算 < 3%：只出现在 logo、当前标签的 2px 下划线、主数据系列。
+     按钮默认是近黑，不是主色。 */
+  --accent:       #1b6c80;
+  --accent-soft:  #e6f0f2;
+  --primary:      #1d2022;   /* 主按钮填充：近黑 + 白字 */
+  --primary-ink:  #ffffff;
+
+  /* ---- 状态语义 -------------------------------------------------------- */
+  /* 四种运行态，语义固定，所有软件一律同色：
+       正常 normal / 告警 warn / 故障 fault / 离线 offline
+     告警与故障必须区分（前者可继续跑，后者必须停）。 */
+  --normal:       #1e7b4f;
+  --normal-bg:    #dcfae5;
+  --normal-ink:   #04250e;
+  --warn:         #92400e;
+  --warn-bg:      #fffbeb;
+  --warn-ink:     #92400e;
+  --warn-edge:    #fde68a;
+  --fault:        #c4242a;
+  --fault-bg:     #ffedea;
+  --fault-ink:    #831c1e;
+  --offline:      #6b7175;
+  --offline-bg:   #eceff0;
+  --offline-ink:  #35393b;
+  /* 「标签」色：给「这是什么东西」的静态识别用，不是状态。
+     刻意取蓝而不是绿——绿在本平台已经等于「正常运行」，拿来标端口来源会被读成状态。 */
+  --tag-bg:       #dbeafe;
+  --tag-ink:      #1d4ed8;
+  /* 「按进程名认出」的色：与端口标签同属静态识别，但来源不同（一个是端口号、
+     一个是进程名），所以要能和上面的蓝区分开。取琥珀而不是黄——黄在本套里
+     是 `--warn`，混用会被读成告警。 */
+  --proc-bg:      #fef3c7;
+  --proc-ink:     #b45309;
+
+  /* 图表三色：一个主体色 + 一个对比色 + 一个强调色。
+     超过三色就是「彩虹图」，本套规则明确禁止。 */
+  --chart-1:      #1b6c80;
+  --chart-2:      #2f70bb;
+  --chart-3:      #a86f0c;
+  --grid:         #e5e9ea;
+
+  /* ---- 圆角（全站只有三个，多一个就显得是拼装的） ---------------------- */
+  --r-sheet:      16px;   /* 工作纸 */
+  --r-card:       8px;    /* 卡片、面板 */
+  --r-control:    6px;    /* 按钮、输入框、标签 */
+
+  /* ---- 尺寸 ------------------------------------------------------------ */
+  --sidebar-w:    228px;
+  /* 收纳态只留一列图标：56px = 32px 控件 + 两侧 12px 内边距，正好放 16px 图标 */
+  --sidebar-w-collapsed: 56px;
+  --topbar-h:     48px;
+  --sheet-inset:  8px;
+  --pad:          24px;   /* 纸面内边距 */
+  --gap:          24px;   /* 唯一的栅格间距，横竖都用它 */
+  --card-pad:     18px;
+  --row-h:        46px;
+  --control-h:    32px;
+  --demo-h:       34px;   /* 演示控制条，不属于产品 UI */
+
+  /* ---- 字号（5 档封顶） ------------------------------------------------ */
+  --fs-title:     22px;   /* 屏标题 h1 */
+  --fs-section:   15px;   /* 区块标题 */
+  --fs-kpi:       28px;   /* 关键数字，最大不超过 40 */
+  --fs-body:      13.5px; /* 正文与表格 */
+  --fs-small:     12px;   /* 标签、坐标轴、状态 */
+
+  /* ---- 字体 ------------------------------------------------------------ */
+  /* IBM Plex Sans 给正文与标题；Plex Mono 只做一件事：编号、ID、表内数字。
+     中文没有 Plex 字形，落到系统中文黑体，这是正确做法而不是缺陷。 */
+  --font:         "IBM Plex Sans", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --font-mono:    "IBM Plex Mono", "Cascadia Mono", Consolas, monospace; /* taste-skill-ignore 只给时刻、编号、模型名等机器值，正文不用等宽 */
+
+  /* ---- 动效（app 屏只用反馈，不用表演） -------------------------------- */
+  --t-fast:       120ms ease-out;
+  --t-base:       180ms ease-out;
+}
+
+/* ============================================================================
+   深色主题
+   不是把浅色调暗，而是同一套关系的等价映射：仍是 frame 比 sheet 暗、sheet 比
+   card 亮，仍是「靠亮度分表面、不靠阴影」。三档文字同样要 ≥ 4.5:1。
+   ========================================================================== */
+[data-theme="dark"] {
+  --frame:        #0b0d0e;
+  --sheet:        #141719;
+  --raised:       #1a1e20;
+  --active:       #242a2c;
+
+  --border:       #272d30;
+  --rule:         #1f2426;
+  --control:      #3c4346;
+
+  --text:         #f2f4f5;
+  --muted:        #aab1b4;
+  --faint:        #8d9598;
+
+  --accent:       #52b0c4;   /* 深底上提亮，保持与白字 4.5:1 */
+  --accent-soft:  #12333a;
+  --primary:      #f2f4f5;   /* 深色下主按钮反相：白底黑字 */
+  --primary-ink:  #0b0d0e;
+
+  --normal:       #45c188;
+  --normal-bg:    #13291e;
+  --normal-ink:   #45c188;
+  --warn:         #e0a33a;
+  --warn-bg:      #2c2214;
+  --warn-ink:     #e0a33a;
+  --warn-edge:    #5a4419;
+  --fault:        #ed6a72;
+  --fault-bg:     #2d1a1c;
+  --fault-ink:    #ed6a72;
+  --offline:      #8d9598;
+  --offline-bg:   #232829;
+  --offline-ink:  #b9c0c2;
+  --tag-bg:       #17233a;
+  --tag-ink:      #8ab4f8;
+  --proc-bg:      #2e2415;
+  --proc-ink:     #e0b26a;
+
+  --chart-1:      #52b0c4;
+  --chart-2:      #6da4e0;
+  --chart-3:      #cf9a37;
+  --grid:         #262d2f;
+}
+
+/* ============================================================================
+   基础重置（所有宿主共用；组件库自己的 reset 先加载，这一层只做兜底）
+   ========================================================================== */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  font-family: var(--font);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--frame);
+  -webkit-font-smoothing: antialiased;
+  /* 关闭字形合成：某些系统会给中文伪粗体，读起来发糊 */
+  font-synthesis: none;
+}
+
+/* 数字统一等宽：表格、KPI、任何会刷新的值。
+   原理：比例数字在小数位变化时宽度会跳，一列数字就对不齐。 */
+.num, .kpi-value, td.num, th.num {
+  font-variant-numeric: tabular-nums;
+}
+
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+a { color: inherit; text-decoration: none; }
+
+/* 焦点必须可见：键盘操作是这套界面的硬要求 */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+::selection {
+  background: var(--accent);
+  color: #fff;
+}
+
+/* 尊重系统的减弱动效设置：内容照常出现，位移与淡入全部取消 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* 浏览器放大（等效视口变窄）时收紧内边距与栅格间距。
+   24px 在 150% 缩放下实际占 36px，画布和右侧校验卡一起被挤得看不清；
+   收到 16px 后同样的窗口能多留出一行内容，少滚一屏。 */
+@media (max-width: 1320px) {
+  :root {
+    --pad:        16px;
+    --gap:        16px;
+    --card-pad:   14px;
+  }
+}
+

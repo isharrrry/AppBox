@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "id": "apphub-theme",
+  "name": "皮肤样式",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": [],
+  "entries": {
+    "python": "py/apphub_theme_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "settingsTabs": [
+      {
+        "id": "apphub-theme",
+        "title": "皮肤样式",
+        "icon": "sun",
+        "order": 20,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "app_title": {
+              "type": "string",
+              "default": "部署中枢",
+              "maxLength": 60
+            },
+            "app_subtitle": {
+              "type": "string",
+              "default": "apphub · 部署与运行保障",
+              "maxLength": 80
+            },
+            "logo": {
+              "type": "string",
+              "default": "",
+              "maxLength": 400000
+            },
+            "theme_mode": {
+              "type": "select",
+              "default": "auto",
+              "options": ["auto", "light", "dark"]
+            },
+            "active_skin_id": {
+              "type": "string",
+              "default": ""
+            },
+            "custom_tokens": {
+              "type": "object",
+              "default": {}
+            }
+          }
+        }
+      }
+    ],
+    "slots": [
+      {
+        "slot": "shell.topbar.actions",
+        "mode": "append",
+        "priority": 10,
+        "entryMode": "component",
+        "componentExport": "ThemeButton"
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#1b6c80" />
+    <!--
+      标签页图标：内联 SVG（data URI），不新增二进制文件也不依赖打包路径。
+      图形语言取自控制台品牌件（圆角方块 + #1b6c80 底），
+      里面的「窗口 + 两行 + 两个点」就是本工具侧栏 brand-mark 的同一个图形，
+      16px 下仍能认出是「部署中枢」。
+    -->
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%231b6c80'/%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='12' y='17' width='40' height='30' rx='4'/%3E%3Cpath d='M12 26h40M20 34h8M20 41h14'/%3E%3C/g%3E%3Ccircle cx='45' cy='34' r='2.6' fill='%23ffffff'/%3E%3Ccircle cx='45' cy='41' r='2.6' fill='%23ffffff'/%3E%3C/svg%3E"
+    />
+    <!-- 只是 JS 执行前的占位；真正的标题由 Shell.vue 按「页面名 · 应用标题」运行时写入。 -->
+    <title>部署中枢</title>
+    <script>
+      // 用局域网 IP + http 访问时不是 secure context，`crypto.randomUUID` 在浏览器里根本不存在
+      // （只有 https / localhost 才有）。自带的页面编辑类浏览器插件直接调它就会抛
+      // `TypeError: crypto.randomUUID is not a function`，它注入的逻辑整段中止。
+      // `getRandomValues` 在非 secure context 里可用，用它补一个等价的 UUID v4。
+      ;(function () {
+        try {
+          var c = window.crypto
+          if (!c || typeof c.randomUUID === 'function') return
+          c.randomUUID = function () {
+            var b = new Uint8Array(16)
+            c.getRandomValues(b)
+            b[6] = (b[6] & 0x0f) | 0x40
+            b[8] = (b[8] & 0x3f) | 0x80
+            var h = []
+            for (var i = 0; i < 16; i++) h.push((b[i] + 0x100).toString(16).slice(1))
+            return (
+              h.slice(0, 4).join('') +
+              '-' +
+              h.slice(4, 6).join('') +
+              '-' +
+              h.slice(6, 8).join('') +
+              '-' +
+              h.slice(8, 10).join('') +
+              '-' +
+              h.slice(10, 16).join('')
+            )
+          }
+        } catch (error) {
+          // crypto 只读改不动：保持原样，控制台本身不依赖它。
+        }
+      })()
+    </script>
+    <script>
+      // 主题必须在首帧之前落到 <html>：等 main.ts 的 bundle 执行再设，
+      // 深色用户会先看到一帧白。键名与 auto 判据与 src/lib/theme.ts 严格一致，改动时两处一起改。
+      ;(function () {
+        try {
+          // 兼容旧键：改名后老用户第一次打开仍沿用原来的主题选择。
+          var mode = localStorage.getItem('as.apphub.theme') || localStorage.getItem('as.deployhub.theme') || 'auto'
+          var dark =
+            mode === 'dark' ||
+            (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+        } catch (error) {
+          document.documentElement.dataset.theme = 'light'
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <noscript>部署中枢需要启用 JavaScript。</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

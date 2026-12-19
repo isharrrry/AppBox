@@ -1,0 +1,16 @@
+﻿{
+  "extends": "../../../web/tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "typeRoots": ["../../../web/node_modules/@types"],
+    "paths": {
+      "@/*": ["./*"],
+      "@/api/*": ["../../../web/src/api/*"],
+      "@/lib/*": ["../../../web/src/lib/*"],
+      "@apphub/sdk": ["../../../web/src/plugin-sdk/sdk-entry.ts"],
+      "@shared/*": ["../../../web/shared/*"],
+      "*": ["../../../web/node_modules/*"]
+    }
+  },
+  "include": ["./**/*.ts", "./**/*.vue", "../web-tests/**/*.ts", "../../../web/src/env.d.ts"]
+}

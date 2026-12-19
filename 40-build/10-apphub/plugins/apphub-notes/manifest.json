@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "id": "apphub-notes",
+  "name": "笔记",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": ["fs.host-write"],
+  "entries": {
+    "python": "py/apphub_notes_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/notes",
+        "label": "笔记",
+        "icon": "list",
+        "order": 50
+      }
+    ],
+    "routes": [
+      {
+        "path": "/notes",
+        "title": "笔记",
+        "keywords": ["记事", "备注"],
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "apphub-notes",
+        "title": "笔记",
+        "icon": "list",
+        "order": 50,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "max_file_mb": {
+              "type": "integer",
+              "default": 20,
+              "min": 1,
+              "max": 50,
+              "label": "单个附件上限（MB）"
+            },
+            "default_view": {
+              "type": "select",
+              "default": "split",
+              "options": ["list", "split"],
+              "label": "默认视图"
+            },
+            "font_scale": {
+              "type": "number",
+              "default": 1,
+              "min": 0.8,
+              "max": 1.5,
+              "label": "正文字号倍率"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

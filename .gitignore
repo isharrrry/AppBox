@@ -1,0 +1,41 @@
+# Python / 构建缓存
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+pytest-of-*/
+build/
+dist/
+dist-wheel/
+*.whl
+
+# 运行时 home（40-build/10-apphub 为源码树默认 home）
+40-build/10-apphub/config/console-settings.json
+40-build/10-apphub/config/services.local.yaml
+40-build/10-apphub/config/credentials.json
+40-build/10-apphub/config/credentials.json.tmp
+40-build/10-apphub/config/resource-report.json
+40-build/10-apphub/config/runstate.json
+40-build/10-apphub/config/runstate.json.tmp
+40-build/10-apphub/config/legends/
+40-build/10-apphub/config/notes/
+40-build/10-apphub/data/
+40-build/10-apphub/logs/
+40-build/10-apphub/packages/
+40-build/10-apphub/backups/
+40-build/10-apphub/exports/
+40-build/10-apphub/.tmp/
+40-build/10-apphub/.tmp_probe/
+40-build/10-apphub/examples/out/
+
+# 前端与插件构建产物
+40-build/10-apphub/web/node_modules/
+40-build/10-apphub/web/dist/
+40-build/10-apphub/web/tsconfig.tsbuildinfo
+40-build/10-apphub/plugins/*/web/
+40-build/10-apphub/src/apphub/web/dist/
+
+# 派生发布件
+80-derived/wheels/
+80-derived/sbom/

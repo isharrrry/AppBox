@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "id": "fixture-demo",
+  "name": "演示插件",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "entries": {
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/demo",
+        "label": "演示",
+        "icon": "play",
+        "group": "扩展",
+        "order": 100
+      }
+    ],
+    "routes": [
+      {
+        "path": "/demo",
+        "title": "演示",
+        "keywords": ["demo", "演示"],
+        "mode": "component",
+        "componentExport": "DemoPage",
+        "keepAlive": false
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "fixture-demo",
+        "title": "演示设置",
+        "icon": "gear",
+        "order": 100,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "demo_text": {
+              "type": "string",
+              "label": "演示文本",
+              "default": "你好，插件"
+            },
+            "demo_enabled": {
+              "type": "boolean",
+              "label": "启用演示开关",
+              "default": true
+            }
+          }
+        }
+      }
+    ],
+    "slots": [
+      {
+        "slot": "shell.topbar.actions",
+        "mode": "append",
+        "priority": 100,
+        "entryMode": "component",
+        "componentExport": "TopbarAction"
+      }
+    ]
+  }
+}

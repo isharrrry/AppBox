@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "id": "apphub-resource",
+  "name": "资源监控",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": ["net.outbound"],
+  "entries": {
+    "python": "py/apphub_resource_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/resource",
+        "label": "资源",
+        "icon": "cpu",
+        "order": 40
+      }
+    ],
+    "routes": [
+      {
+        "path": "/resource",
+        "title": "资源",
+        "keywords": ["上报", "心跳"],
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "apphub-resource",
+        "title": "资源监控",
+        "icon": "cpu",
+        "order": 40,
+        "mode": "component",
+        "componentExport": "Settings"
+      }
+    ]
+  }
+}

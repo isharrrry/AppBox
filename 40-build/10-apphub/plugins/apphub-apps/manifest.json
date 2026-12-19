@@ -1,0 +1,223 @@
+{
+  "schema": 1,
+  "id": "apphub-apps",
+  "name": "应用和仓库",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": ["net.outbound", "fs.host-write", "repo.credentials", "process.manage"],
+  "entries": {
+    "python": "py/apphub_apps_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/apps",
+        "label": "应用",
+        "icon": "chip",
+        "order": 10
+      },
+      {
+        "path": "/repositories",
+        "label": "仓库",
+        "icon": "download",
+        "order": 15,
+        "visibleWhen": {
+          "capability": "apphub:apphub-apps:repo.unlocked"
+        }
+      }
+    ],
+    "routes": [
+      {
+        "path": "/apps",
+        "title": "应用",
+        "keywords": ["应用管理"],
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      },
+      {
+        "path": "/repositories",
+        "title": "仓库",
+        "keywords": ["资源仓库", "资源源"],
+        "mode": "component",
+        "componentExport": "Repositories",
+        "keepAlive": true
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "apphub-apps",
+        "title": "应用和仓库",
+        "icon": "chip",
+        "order": 60,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "auto_deploy_plugins": {
+              "type": "boolean",
+              "default": true,
+              "label": "下载应用包后自动部署包内插件"
+            },
+            "auto_enable_plugins": {
+              "type": "boolean",
+              "default": true,
+              "label": "部署后自动启用包内插件"
+            }
+          }
+        }
+      }
+    ],
+    "capabilities": [
+      {
+        "object": "app",
+        "action": "list",
+        "title": "列出应用",
+        "description": "列出本机应用与安装版本",
+        "dangerous": false
+      },
+      {
+        "object": "app",
+        "action": "import",
+        "title": "导入本机应用",
+        "description": "导入本机路径的应用（引用或复制）",
+        "dangerous": false
+      },
+      {
+        "object": "app",
+        "action": "open",
+        "title": "打开应用",
+        "description": "打开应用（在宿主机启动进程/文件/网址）",
+        "dangerous": true
+      },
+      {
+        "object": "app",
+        "action": "remove-install",
+        "title": "移除应用安装",
+        "description": "卸载/移除一个应用安装版本（默认保留用户数据）",
+        "dangerous": true
+      },
+      {
+        "object": "repo",
+        "action": "get-settings",
+        "title": "查看仓库设置",
+        "description": "查看仓库源与资源服务设置",
+        "dangerous": false
+      },
+      {
+        "object": "repo",
+        "action": "list",
+        "title": "查看仓库目录",
+        "description": "查看仓库目录（可筛选/刷新）",
+        "dangerous": false
+      },
+      {
+        "object": "repo",
+        "action": "add-item",
+        "title": "手动登记仓库条目",
+        "description": "手动登记所选仓库同源的 ZIP 直链",
+        "dangerous": false
+      },
+      {
+        "object": "repo",
+        "action": "remove-item",
+        "title": "移除仓库条目",
+        "description": "移除本机手动登记的仓库条目，保留安装文件",
+        "dangerous": true
+      },
+      {
+        "object": "repo",
+        "action": "refresh",
+        "title": "刷新仓库目录",
+        "description": "刷新仓库目录缓存",
+        "dangerous": false
+      },
+      {
+        "object": "transfer",
+        "action": "start",
+        "title": "开始下载",
+        "description": "开始下载仓库条目",
+        "dangerous": false
+      },
+      {
+        "object": "transfer",
+        "action": "list",
+        "title": "列出传输任务",
+        "description": "列出下载/上传任务",
+        "dangerous": false
+      },
+      {
+        "object": "transfer",
+        "action": "action",
+        "title": "传输任务动作",
+        "description": "对传输任务执行 pause/resume/cancel/cleanup",
+        "dangerous": false
+      },
+      {
+        "object": "transfer",
+        "action": "clear",
+        "title": "清理传输历史",
+        "description": "按任务 id 清理已结束（completed/canceled）的传输历史记录，不动安装与文件",
+        "dangerous": true
+      },
+      {
+        "object": "deploy",
+        "action": "preview",
+        "title": "预览部署",
+        "description": "预览安装版本的 apphub.yaml 服务清单与冲突",
+        "dangerous": false
+      },
+      {
+        "object": "deploy",
+        "action": "add",
+        "title": "加入部署",
+        "description": "把选中的包内服务加入服务目录",
+        "dangerous": false
+      },
+      {
+        "object": "deploy",
+        "action": "remove",
+        "title": "移除部署",
+        "description": "解绑包内服务（默认先停止运行中进程）",
+        "dangerous": true
+      },
+      {
+        "object": "publish",
+        "action": "status",
+        "title": "查看发布状态",
+        "description": "查看发布项、分享凭证与资源服务状态",
+        "dangerous": false
+      },
+      {
+        "object": "publish",
+        "action": "install",
+        "title": "发布安装版本",
+        "description": "为安装版本生成发布快照；给 source_id 时推送到该资源源",
+        "dangerous": false
+      },
+      {
+        "object": "publish",
+        "action": "create-share",
+        "title": "创建分享凭证",
+        "description": "签发资源服务分享凭证（明文 token 仅返回一次）",
+        "dangerous": true
+      },
+      {
+        "object": "repo",
+        "action": "unlocked",
+        "title": "仓库是否解锁",
+        "description": "仓库是否处于解锁可用状态（供导航可见性求值）",
+        "dangerous": false
+      },
+      {
+        "object": "app",
+        "action": "deploy-bundled-plugins",
+        "title": "部署包内插件",
+        "description": "识别应用安装包内声明的 apphub 插件并部署启用（返回部署状态与可重试错误）",
+        "dangerous": false
+      }
+    ]
+  }
+}

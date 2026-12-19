@@ -1,0 +1,48 @@
+[project]
+name = "apphub-core"
+version = "0.1.0"
+description = "apphub：通用插件化应用与服务编排控制台（进程监督、端口巡检、应用/仓库管理与资源监控）。"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+apphub = "apphub.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27", "build>=1.2"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["*.tests", "*.tests.*", "apphub.testing", "apphub.testing.*"]
+
+[tool.setuptools.package-data]
+apphub = [
+    "resources/*",
+    "web/dist/*",
+    "web/dist/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["src", "plugins"]
+pythonpath = [
+    "src",
+    "plugins/apphub-services/py",
+    "plugins/apphub-apps/py",
+    "plugins/apphub-events/py",
+    "plugins/apphub-notes/py",
+    "plugins/apphub-resource/py",
+    "plugins/apphub-theme/py",
+]
+addopts = "-q --import-mode=importlib"

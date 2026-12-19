@@ -1,0 +1,77 @@
+/* Element Plus 变量映射到平台令牌。
+   原则：Element Plus 只提供控件行为（开关、抽屉、message），颜色与圆角一律跟随
+   tokens.css，这样深浅主题切换不需要写第二套 Element Plus 主题。 */
+:root {
+  --el-font-family: var(--font);
+  --el-font-size-base: var(--fs-body);
+  --el-border-radius-base: var(--r-control);
+  --el-border-radius-small: 4px;
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: var(--accent);
+  --el-color-primary-light-5: var(--accent-soft);
+  --el-color-primary-light-7: var(--accent-soft);
+  --el-color-primary-light-9: var(--accent-soft);
+  --el-color-success: var(--normal);
+  --el-color-warning: var(--warn);
+  --el-color-danger: var(--fault);
+  --el-color-error: var(--fault);
+  --el-text-color-primary: var(--text);
+  --el-text-color-regular: var(--muted);
+  --el-text-color-secondary: var(--faint);
+  --el-text-color-placeholder: var(--faint);
+  --el-border-color: var(--control);
+  --el-border-color-light: var(--border);
+  --el-border-color-lighter: var(--rule);
+  --el-fill-color-blank: var(--sheet);
+  --el-bg-color: var(--sheet);
+  --el-bg-color-overlay: var(--sheet);
+  --el-fill-color-light: var(--raised);
+  --el-fill-color-lighter: var(--raised);
+  --el-mask-color: rgba(20, 23, 26, 0.5);
+}
+
+/* 输入框与下拉框固定 34px，与 app.css 的 .input/.select 同高，
+   免得一行里 Element Plus 控件与原生控件错开 2px。 */
+.el-input__wrapper,
+.el-select__wrapper {
+  min-height: 34px;
+}
+
+.el-button {
+  font-weight: 500;
+}
+
+/* 弹出层挂到 body，不继承 [data-theme] 的令牌；把主题变量复制一份即可。
+   这里不重复颜色值，全部引用 tokens.css 的变量。 */
+.el-popper,
+.el-message-box,
+.el-dialog,
+.el-drawer,
+.el-message {
+  --el-bg-color: var(--sheet);
+  --el-text-color-primary: var(--text);
+  --el-text-color-regular: var(--muted);
+  --el-border-color-light: var(--border);
+  --el-fill-color-blank: var(--sheet);
+  --el-fill-color-light: var(--raised);
+}
+
+.el-drawer {
+  background: var(--sheet);
+  --el-drawer-padding-primary: 18px;
+}
+
+.el-drawer__header {
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--fs-section);
+  font-weight: 600;
+}
+
+/* 开关：关闭态用控件边色，开启态用状态绿——「值守中」是一种运行态，不是主色动作。 */
+.el-switch {
+  --el-switch-on-color: var(--normal);
+  --el-switch-off-color: var(--control);
+}

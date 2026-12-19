@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "id": "apphub-events",
+  "name": "事件日志",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "activation": "startup",
+  "permissions": [],
+  "entries": {
+    "python": "py/apphub_events_lib/plugin.py",
+    "web": "web/index.mjs"
+  },
+  "contributes": {
+    "nav": [
+      {
+        "path": "/events",
+        "label": "事件",
+        "icon": "clock",
+        "order": 30
+      }
+    ],
+    "routes": [
+      {
+        "path": "/events",
+        "title": "事件",
+        "keywords": ["日志", "事件流"],
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      }
+    ],
+    "settingsTabs": [
+      {
+        "id": "apphub-events",
+        "title": "事件日志",
+        "icon": "clock",
+        "order": 30,
+        "mode": "component",
+        "componentExport": "Settings",
+        "schema": {
+          "fields": {
+            "max_events": {
+              "type": "integer",
+              "default": 300,
+              "min": 100,
+              "max": 5000,
+              "label": "内存缓冲条数"
+            },
+            "persist": {
+              "type": "boolean",
+              "default": false,
+              "label": "跨重启持久化"
+            },
+            "retention_days": {
+              "type": "integer",
+              "default": 7,
+              "min": 1,
+              "max": 90,
+              "label": "持久化保留天数"
+            },
+            "auto_refresh": {
+              "type": "boolean",
+              "default": false,
+              "label": "自动刷新事件页"
+            },
+            "refresh_interval_s": {
+              "type": "integer",
+              "default": 3,
+              "min": 2,
+              "max": 60,
+              "label": "自动刷新周期（秒）"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
