@@ -12,6 +12,7 @@ from apphub.application.shared.errors import CODE_PLUGIN_NOT_FOUND, AppError
 
 JS_BYTES = b"export const answer = 42;\n"
 SVG_BYTES = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+VIDEO_BYTES = b"\x1aE\xdf\xa3fake-webm-bytes"
 CSS_BYTES = b"body { color: #123456; }\n"
 
 
@@ -87,6 +88,7 @@ def write_package(
     (web / "index.mjs").write_bytes(JS_BYTES)
     (web / "style.css").write_bytes(CSS_BYTES)
     (web / "icon.svg").write_bytes(SVG_BYTES)
+    (web / "clip.webm").write_bytes(VIDEO_BYTES)
     (web / "sub" / "app.js").write_text("console.log('sub');", encoding="utf-8")
     # 这些文件故意放在 web/ 里：即使存在也必须被白名单挡掉。
     (web / "data.json").write_text('{"secret":"JSON-LEAK"}', encoding="utf-8")
@@ -136,6 +138,23 @@ def test_active_plugin_assets_served_with_nosniff_and_svg_csp(tmp_path):
     assert svg.headers["content-type"].startswith("image/svg+xml")
     assert svg.headers["x-content-type-options"] == "nosniff"
     assert svg.headers["content-security-policy"] == "script-src 'none'; style-src 'unsafe-inline'"
+
+    # 离线媒体资源：插件自带视频/音频也走同一套白名单（video/webm + nosniff）
+    webm = client.get("/plugin-assets/demo-plugin@1.0.0/clip.webm")
+    assert webm.status_code == 200
+    assert webm.content == VIDEO_BYTES
+    assert webm.headers["content-type"].startswith("video/webm")
+    assert webm.headers["x-content-type-options"] == "nosniff"
+    assert webm.headers["accept-ranges"] == "bytes"
+
+    # 音视频拖动进度条依赖 Range/206；不能每次整文件读入再返回 200。
+    ranged = client.get(
+        "/plugin-assets/demo-plugin@1.0.0/clip.webm",
+        headers={"Range": "bytes=0-3"},
+    )
+    assert ranged.status_code == 206
+    assert ranged.content == VIDEO_BYTES[:4]
+    assert ranged.headers["content-range"].startswith("bytes 0-3/")
 
 
 def test_python_plugin_only_served_when_active(tmp_path):

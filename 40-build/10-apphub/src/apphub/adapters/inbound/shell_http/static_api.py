@@ -15,12 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from apphub.application.pluginhost.manifest import load_manifest_file
 from apphub.application.shared.errors import AppError
 
-# 后缀白名单：前端模块、样式、图片与字体足够；不开放任意 .json（防止 manifest/配置外泄）。
+# 后缀白名单：前端模块、样式、图片、字体与离线音视频足够；不开放任意 .json（防止 manifest/配置外泄）。
 _ASSET_MEDIA_TYPES: dict[str, str] = {
     ".mjs": "text/javascript; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -32,6 +32,13 @@ _ASSET_MEDIA_TYPES: dict[str, str] = {
     ".webp": "image/webp",
     ".woff": "font/woff",
     ".woff2": "font/woff2",
+    # 插件随包携带的离线媒体资源（例如首页视频、音频）。
+    ".webm": "video/webm",
+    ".mp4": "video/mp4",
+    ".ogg": "video/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
 }
 
 
@@ -197,10 +204,6 @@ def _serve_asset(runtime: Any, dir_name: str, file_path: str) -> Response:
         return _not_found()
     if not candidate.is_file():
         return _not_found()
-    try:
-        content = candidate.read_bytes()
-    except OSError:
-        return _not_found()
 
     headers = {
         "X-Content-Type-Options": "nosniff",
@@ -209,7 +212,8 @@ def _serve_asset(runtime: Any, dir_name: str, file_path: str) -> Response:
     }
     if suffix == ".svg":
         headers["Content-Security-Policy"] = "script-src 'none'; style-src 'unsafe-inline'"
-    return Response(content=content, media_type=media_type, headers=headers)
+    # FileResponse 流式发送并原生支持 Range/ETag/Last-Modified，音视频拖动不会整文件读入内存。
+    return FileResponse(candidate, media_type=media_type, headers=headers)
 
 
 def register_static_routes(app: FastAPI, *, runtime: Any) -> None:
