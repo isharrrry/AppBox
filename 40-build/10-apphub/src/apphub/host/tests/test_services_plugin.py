@@ -189,7 +189,7 @@ def make_plugin(tmp_path: Path, monkeypatch):
         host = _MinimalHost(tmp_path)
         manifest = load_manifest_file(
             MANIFEST_PATH,
-            dir_name=f"{PLUGIN_ID}@1.0.0",
+            dir_name=f"{PLUGIN_ID}@1.0.1",
             check_entry_files=False,
         )
         host.settings_hub.register_schema(PLUGIN_ID, manifest.settings_tabs[0].schema)
@@ -261,13 +261,13 @@ def _services_client(bundle) -> TestClient:
 def test_manifest_declares_services_contract():
     manifest = load_manifest_file(
         MANIFEST_PATH,
-        dir_name=f"{PLUGIN_ID}@1.0.0",
+        dir_name=f"{PLUGIN_ID}@1.0.1",
         check_entry_files=False,
     )
     assert manifest.schema == 1
     assert manifest.id == PLUGIN_ID
     assert manifest.name == "服务和进程"
-    assert manifest.version == "1.0.0"
+    assert manifest.version == "1.0.1"
     assert manifest.api_version == "1"
     assert manifest.activation == "startup"
     assert manifest.permissions == (
@@ -284,9 +284,11 @@ def test_manifest_declares_services_contract():
     ]
     assert [(r.path, r.title, r.component_export, r.keep_alive) for r in manifest.routes] == [
         ("/", "服务", "default", True),
+        # 备用入口始终存在：首页被其它插件占用时，全局搜索仍可跳到服务页。
+        ("/services", "服务", "default", True),
         ("/ports", "进程", "Ports", True),
     ]
-    assert manifest.routes[1].keywords == ("端口", "端口占用")
+    assert manifest.routes[2].keywords == ("端口", "端口占用")
 
     assert len(manifest.settings_tabs) == 1
     tab = manifest.settings_tabs[0]

@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { StatusPill, request } from '@apphub/sdk'
+import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { PLUGIN_CTX_KEY, StatusPill, request, type PluginCtx } from '@apphub/sdk'
 import type { Health } from './api/services'
+import { registerServiceSearch } from './service-search'
+import { refreshCatalog, state } from './store/console'
 
 /**
  * 顶栏状态槽（`shell.topbar.status`）：看门狗线程是否在跑。
@@ -15,6 +17,8 @@ const HEALTH_POLL_MS = 5000
 const health = ref<Health | null>(null)
 const failed = ref(false)
 let timer: ReturnType<typeof setInterval> | undefined
+const pluginCtx = inject(PLUGIN_CTX_KEY, null) as PluginCtx | null
+let offSearch: (() => void) | null = null
 
 async function fetchHealth(): Promise<void> {
   try {
@@ -48,6 +52,12 @@ function onVisibilityChange(): void {
 }
 
 onMounted(() => {
+  // 服务搜索源随常驻槽位注册：首页被其它插件接管时，/ 页面实例会被 KeepAlive 剪掉，
+  // 若仍把搜索源绑在 Services.vue 生命周期上，默认首页会搜不到任何服务条目。
+  offSearch = registerServiceSearch(pluginCtx)
+  // 搜索源依赖 state.services；默认停在视频首页时 Services.vue 不会挂载，
+  // 这里预加载一次目录，保证全局搜索无需先访问服务页也能命中条目/分组。
+  if (pluginCtx && state.loading) void refreshCatalog()
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (document.visibilityState === 'hidden') return
@@ -57,6 +67,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  offSearch?.()
+  offSearch = null
   clearTimer()
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', onVisibilityChange)

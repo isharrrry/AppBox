@@ -252,6 +252,12 @@ export async function fetchServiceEvents(serviceId: string, limit = 50): Promise
 let catalogTimer: ReturnType<typeof setInterval> | undefined
 let healthTimer: ReturnType<typeof setInterval> | undefined
 let polling = false
+/**
+ * 轮询引用计数：Services.vue 与 Ports.vue 共用同一份定时器；另外启用
+ * 接管首页的插件后，服务页会在 `/` 与 `/services` 两个 host 下各持有一个缓存实例。
+ * 用引用计数保证任意一个实例卸载（KeepAlive 剪缓存）不会把其它实例还在用的轮询停掉。
+ */
+let pollingRefs = 0
 let pollSyncInFlight = false
 
 function clearTimers(): void {
@@ -325,6 +331,7 @@ async function syncUiPollFromPluginSettings(): Promise<void> {
 }
 
 export function startPolling(): void {
+  pollingRefs += 1
   if (polling) return
   polling = true
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -340,7 +347,8 @@ export function startPolling(): void {
 }
 
 export function stopPolling(): void {
-  if (!polling) return
+  pollingRefs = Math.max(0, pollingRefs - 1)
+  if (pollingRefs > 0 || !polling) return
   polling = false
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimers()
@@ -404,6 +412,15 @@ export function loadLog(id: string, lines = 200): Promise<LogPayload> {
 
 /** 只为测试与「切换插件后重连」准备：清空到首屏状态。 */
 export function resetConsoleState(): void {
+  // 仅测试/重连场景：把共享轮询引用计数一并归零并停止定时器，避免残留计数让后续 start/stop 错位。
+  pollingRefs = 0
+  if (polling) {
+    polling = false
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+    clearTimers()
+  }
   state.services = []
   state.ports = []
   state.events = []

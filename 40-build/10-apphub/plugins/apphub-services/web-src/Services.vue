@@ -1,18 +1,15 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watchEffect } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watchEffect } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ApiError,
   Card,
   Icon,
-  PLUGIN_CTX_KEY,
   PageHead,
   StatusPill,
   describeError,
   formatPorts,
   formatRelative,
-  type PluginCtx,
-  type PluginSearchHit,
 } from '@apphub/sdk'
 import AppDialog from './AppDialog.vue'
 import LogDrawer from './LogDrawer.vue'
@@ -89,50 +86,6 @@ const groups = computed(() => groupServices(state.services))
 const runningCount = computed(() => state.services.filter((item) => item.status === 'running').length)
 /** 只数「真在值守」的：开关开着但被手动停止压住的条目不会自动拉起，算进去就虚报。 */
 const watchedCount = computed(() => state.services.filter((item) => isWatching(item)).length)
-
-/* ------------------------------------------------------------ 全局搜索源 */
-
-/**
- * 向壳注册服务/分组搜索源（§6.1）：全局搜索框聚合各插件 provider，不再由壳硬编码
- * `/api/services`。锚点沿用旧壳约定——条目名（`.svc-name`）与分组卡标题。
- */
-const pluginCtx = inject(PLUGIN_CTX_KEY, null) as PluginCtx | null
-let unregisterSearch: (() => void) | null = null
-
-function registerServiceSearch(): void {
-  if (!pluginCtx || unregisterSearch) return
-  unregisterSearch = pluginCtx.search.register((query: string): PluginSearchHit[] => {
-    const q = String(query || '').trim().toLowerCase()
-    if (!q) return []
-    const hits: PluginSearchHit[] = []
-    for (const service of state.services) {
-      const haystack = [service.id, service.label, service.group, service.note].join('\n').toLowerCase()
-      if (!haystack.includes(q)) continue
-      hits.push({
-        key: `service:${service.id}`,
-        kind: 'service',
-        title: service.label,
-        hint: `${service.group || '未分组'} · ${statusLabel(service.status)}`,
-        path: '/',
-        anchor: service.label,
-        score: 60,
-      })
-    }
-    for (const group of groups.value) {
-      if (!group.name.toLowerCase().includes(q)) continue
-      hits.push({
-        key: `group:${group.name}`,
-        kind: 'group',
-        title: group.name,
-        hint: `${group.items.length} 个条目`,
-        path: '/',
-        anchor: group.name,
-        score: 50,
-      })
-    }
-    return hits
-  })
-}
 
 /** 行内「多久之前」用同一个基准，否则同屏十几行会各算各的。 */
 const nowSeconds = () => Math.floor(Date.now() / 1000)
@@ -401,7 +354,6 @@ onMounted(() => {
   startPolling()
   if (state.loading) void refreshCatalog()
   void loadDefs()
-  registerServiceSearch()
   window.addEventListener('paste', onWindowPaste)
 })
 
@@ -533,8 +485,6 @@ onBeforeUnmount(() => {
   }
   releaseDraftPreview()
   window.removeEventListener('paste', onWindowPaste)
-  unregisterSearch?.()
-  unregisterSearch = null
   stopPolling()
 })
 

@@ -763,7 +763,9 @@ export function runSearch(query: string): ShellSearchResult[] {
   for (const plugin of pluginsOf()) {
     if (!isRenderablePlugin(plugin)) continue
     for (const route of plugin.contributes?.routes ?? []) {
-      if (!route) continue
+      // 只有实际挂载的路由才贡献搜索关键词：被替换/冲突未生效的路由
+      // （如首页被其它插件占用后的原服务路由）不能把关键词错绑到当前占用该路径的页面上。
+      if (!route || route.effective !== true) continue
       const path = String(route.mountPath || route.path || '')
       if (!path || !Array.isArray(route.keywords) || !route.keywords.length) continue
       keywordsByPath.set(path, route.keywords)

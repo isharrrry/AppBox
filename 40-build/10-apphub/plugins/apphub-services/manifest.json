@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "apphub-services",
   "name": "服务和进程",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": "1",
   "activation": "startup",
   "permissions": [
@@ -34,6 +34,17 @@
       {
         "path": "/",
         "title": "服务",
+        "mode": "component",
+        "componentExport": "default",
+        "keepAlive": true
+      },
+      {
+        "path": "/services",
+        "title": "服务",
+        "keywords": [
+          "服务管理",
+          "条目"
+        ],
         "mode": "component",
         "componentExport": "default",
         "keepAlive": true

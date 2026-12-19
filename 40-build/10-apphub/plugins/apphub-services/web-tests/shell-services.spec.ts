@@ -3,9 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ElDrawer, ElMessage, ElSwitch } from 'element-plus'
 import { PLUGIN_CTX_KEY, configurePluginHost, createPluginContext } from '@apphub/sdk'
-import Services from '../web-src/Services.vue'
+import type { Service } from '../web-src/api/services'
 import TickButton from '../web-src/TickButton.vue'
 import WatchPill from '../web-src/WatchPill.vue'
+import { serviceSearchRoutePath } from '../web-src/service-search'
 import { resetConsoleState, state } from '../web-src/store/console'
 
 /**
@@ -37,6 +38,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   document.body.className = ''
+  serviceSearchRoutePath.value = '/'
 })
 
 describe('顶栏状态槽：看门狗药丸', () => {
@@ -157,7 +159,36 @@ describe('顶栏动作槽：立即检查', () => {
   })
 })
 
-describe('全局搜索：服务/分组搜索源', () => {
+describe('全局搜索：服务/分组搜索源（常驻顶栏槽位）', () => {
+  function sampleService(): Service {
+    return {
+      id: 'demo-web',
+      label: '示例服务',
+      group: '示例分组',
+      note: 'Core 规则层',
+      mode: 'server',
+      mode_label: '浏览器宿主',
+      default_mode: 'server',
+      modes: [],
+      status: 'running',
+      pid: 4242,
+      started_at: null,
+      stopped_at: null,
+      exit_code: null,
+      last_error: '',
+      starts: 1,
+      failures: 0,
+      watchdog: false,
+      watch_suppressed: false,
+      interval_s: 5,
+      startup_timeout_s: 90,
+      last_watch_at: null,
+      last_watch_reason: '',
+      listen: [],
+      ready: true,
+    }
+  }
+
   it('provider 返回 service/group 命中（带 path 与 anchor），卸载时注销', async () => {
     const providers: Array<{ pluginId: string; provider: (query: string) => any[] }> = []
     const off = vi.fn()
@@ -171,40 +202,13 @@ describe('全局搜索：服务/分组搜索源', () => {
 
     resetConsoleState()
     state.loading = false
-    state.services = [
-      {
-        id: 'demo-web',
-        label: '示例服务',
-        group: '示例分组',
-        note: 'Core 规则层',
-        mode: 'server',
-        mode_label: '浏览器宿主',
-        default_mode: 'server',
-        modes: [],
-        status: 'running',
-        pid: 4242,
-        started_at: null,
-        stopped_at: null,
-        exit_code: null,
-        last_error: '',
-        starts: 1,
-        failures: 0,
-        watchdog: false,
-        watch_suppressed: false,
-        interval_s: 5,
-        startup_timeout_s: 90,
-        last_watch_at: null,
-        last_watch_reason: '',
-        listen: [],
-        ready: true,
-      },
-    ]
+    state.services = [sampleService()]
 
     const ctx = createPluginContext('apphub-services')
     const Host = defineComponent({
       setup() {
         provide(PLUGIN_CTX_KEY, ctx)
-        return () => h(Services)
+        return () => h(WatchPill)
       },
     })
     const wrapper = mount(Host, { global: { plugins: [ElSwitch, ElDrawer] } })
@@ -222,6 +226,48 @@ describe('全局搜索：服务/分组搜索源', () => {
     expect(off).toHaveBeenCalled()
 
     // 还原宿主钩子，避免影响后续用例
+    configurePluginHost({ registerSearchProvider: () => () => undefined })
+  })
+
+  it('首页 / 被其它插件接管时，服务搜索命中跳到备用入口 /services', async () => {
+    const providers: Array<{ pluginId: string; provider: (query: string) => any[] }> = []
+    configurePluginHost({
+      registerSearchProvider: (pluginId, provider) => {
+        providers.push({ pluginId, provider })
+        return () => undefined
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown) => {
+        const url = String(input)
+        if (url === '/api/plugins') {
+          return envelope({ plugins: [], route_overrides: { '/': 'apphub-other' } })
+        }
+        return envelope({})
+      }),
+    )
+
+    resetConsoleState()
+    state.loading = false
+    state.services = [sampleService()]
+
+    const ctx = createPluginContext('apphub-services')
+    const Host = defineComponent({
+      setup() {
+        provide(PLUGIN_CTX_KEY, ctx)
+        return () => h(WatchPill)
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
+
+    expect(providers).toHaveLength(1)
+    const hits = providers[0].provider('示例服务')
+    expect(hits.some((hit) => hit.kind === 'service' && hit.path === '/services')).toBe(true)
+
+    wrapper.unmount()
+    ctx.dispose()
     configurePluginHost({ registerSearchProvider: () => () => undefined })
   })
 })

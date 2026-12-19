@@ -19,6 +19,7 @@ import {
 } from '@/api/http'
 import { refreshPlugins } from '@/store/shell'
 import type { PluginInfo, PluginsPayload } from '@/plugin-sdk/types'
+import { emitPluginEvent } from '@/plugin-sdk/ctx'
 
 /**
  * 设置 → 插件管理（壳固定 Tab）。
@@ -553,6 +554,8 @@ async function saveRouteOverrides(): Promise<void> {
   routeSaving.value = true
   try {
     await patchPreferences({ route_overrides: composedValues(routeDraft) })
+    // 让常驻插件（如服务搜索源）立即重读首页归属，不必等 5 秒节流。
+    emitPluginEvent('route:overrides-changed')
     ElMessage.success('已保存路由主用选择')
   } catch (error) {
     ElMessage.error(describeError(error))
