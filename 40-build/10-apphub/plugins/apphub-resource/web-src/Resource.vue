@@ -183,10 +183,15 @@ const cpuGauge = computed<GaugeRow>(() => {
   const usage = typeof cpu.usage_percent === 'number' ? cpu.usage_percent : null
   // 首次采集算不出增量：后端**不给这个字段**，界面就显示「—」并留空槽，不补 0。
   const usageText = usage === null ? '—' : `${usage}%`
+  // `cores` 是逻辑线程数：开超线程时是物理核的 2 倍，不能把它直接写成「40 核」。
+  const coresText =
+    typeof cpu.physical_cores === 'number' && cpu.physical_cores > 0 && cpu.physical_cores < cpu.cores
+      ? `${cpu.physical_cores} 核 ${cpu.cores} 线程`
+      : `${cpu.cores} 核`
   return {
     key: 'cpu',
     label: 'CPU',
-    detail: `${cpu.cores} 核 · 使用率 ${usageText}`,
+    detail: `${coresText} · 使用率 ${usageText}`,
     bar: usage === null ? null : clampPercent(usage),
     text: usageText,
     tone: usage === null ? null : gaugeTone(usage),
@@ -248,9 +253,25 @@ const partitionTotals = computed(() => {
 const diskGauge = computed<GaugeRow>(() => {
   const disk = payload.value?.disk
   if (!disk) return emptyGauge('disk', '磁盘')
-  // 这条 gauge 是**告警口径**：只看清单所在的那块盘，百分比用后端算好的。
-  // 改成全机分区合计会把一块空的大盘摊薄（182 上 8% 会显示成 1%），
-  // 「哪块盘快满」这个最该报警的信号就没了；合计只放在下面的「磁盘分区」小节。
+  // 有分区明细时用**全机分区合计**（按设备去重，与「磁盘分区」小节的合计同口径）：
+  // 只看清单所在的主分区会把 14 TB 的数据盘漏掉，整机明明十几 TB 却显示 365 GB。
+  // 单块盘快满的告警信号由下方「磁盘分区」逐条的阈值色承担，不再拿主分区的百分比冒充整机。
+  const totals = partitionTotals.value
+  if (totals && totals.total > 0) {
+    const usedPercent = Math.round((1000 * totals.used) / totals.total) / 10
+    const free = totals.total - totals.used
+    return {
+      key: 'disk',
+      label: '磁盘',
+      detail: `合计 ${totals.count} 个分区 · 已用 ${gbText(totals.used)} / ${gbText(totals.total)} · ${
+        free >= 0 ? `可用 ${gbText(free)}` : '已用超过总容量'
+      }`,
+      bar: clampPercent(usedPercent),
+      text: `${numText(usedPercent, 1)}%`,
+      tone: gaugeTone(usedPercent),
+    }
+  }
+  // 老采集端没有 partitions：退回主分区口径（与以前的展示一致）。
   const mount = disk.mount ? `${disk.mount} · ` : ''
   const free = disk.total_gb - disk.used_gb
   return {
@@ -322,7 +343,7 @@ const gpuInstances = computed(() => gpu.value?.instances ?? [])
  * 只把「本机为什么可能采不到」说清楚，不让一个空块没有解释。
  */
 const GPU_MISSING_WHY =
-  '本机没读到 GPU 计数：Linux 依次试 NVML（libnvidia-ml）、/sys/class/drm 与 nvidia-smi，Windows 试 NVML 与 nvidia-smi；都没读到就报未采集。单个指标驱动不支持时照实报空（MIG 实例的利用率就是这样）。'
+  '本机没读到 GPU 计数：Linux 依次试 /sys/class/drm 与 nvidia-smi，Windows 试 NVML 与 nvidia-smi；都没读到就报未采集。单个指标驱动不支持时照实报空（MIG 实例的利用率就是这样）。'
 const NET_MISSING_WHY =
   '本机没读到网卡计数器：Windows 走 iphlpapi.GetIfTable2，Linux 读 /proc/net/dev；连一块已连上的网卡都没有时也报未采集。'
 const NET_WARMING_WHY = '首次采样只记了基线：速率要两次采样才差得出来，下一轮（5 秒后）就有。'
@@ -330,7 +351,18 @@ const NET_WARMING_WHY = '首次采样只记了基线：速率要两次采样才�
 const gpuRows = computed(() => {
   const item = gpu.value
   if (!item) return []
-  const util = typeof item.util_percent === 'number' ? `${item.util_percent}%` : '—'
+  const currentUtil = typeof item.util_percent === 'number' ? item.util_percent : null
+  const recentMax = typeof item.util_recent_max === 'number' ? item.util_recent_max : null
+  const recentWindow = typeof item.util_window_s === 'number' ? Math.round(item.util_window_s) : null
+  // 主口径用「近 N 秒最高」而不是瞬时值：瞬时值空闲时永远是 0%，看不出最近有没有被用过；
+  // 滚动窗口能直接体现「刚跑过一次 94%」。老采集端没有窗口数据时才退回瞬时利用率。
+  const hasRecent = recentMax !== null && recentWindow !== null
+  const utilLabel = hasRecent ? `近 ${recentWindow} 秒最高` : '利用率'
+  const util = hasRecent
+    ? `${recentMax}%`
+    : currentUtil === null
+      ? '—'
+      : `${currentUtil}%`
   const instances = gpuInstances.value
   let memory = '—'
   const measured = instances.filter(
@@ -349,7 +381,7 @@ const gpuRows = computed(() => {
     memory = `共 ${item.mem_total_mb} MB`
   }
   const rows = [
-    { key: 'util', label: '利用率', value: util },
+    { key: 'util', label: utilLabel, value: util },
     { key: 'memory', label: '显存', value: memory },
   ]
   // MIG 切分后逐实例列出显存：整卡显存是被切开的，只报总量看不出每个实例还剩多少。
@@ -365,6 +397,24 @@ const gpuRows = computed(() => {
     rows.push({ key: `mig-${index}`, label: `MIG ${instance.name}`, value })
   })
   return rows
+})
+
+/** 近 N 秒没算过（最高值 0）而显存被占着：说明「显存常驻 ≠ 正在计算」。 */
+const gpuIdleHint = computed(() => {
+  const item = gpu.value
+  if (!item) return ''
+  const usedMb = item.mem_used_mb
+  if (typeof usedMb !== 'number' || usedMb <= 0) return ''
+  const recentMax = typeof item.util_recent_max === 'number' ? item.util_recent_max : null
+  const recentWindow = typeof item.util_window_s === 'number' ? Math.round(item.util_window_s) : null
+  if (recentMax !== null && recentWindow !== null) {
+    if (recentMax > 0) return ''
+    return `近 ${recentWindow} 秒无计算任务；显存 ${usedMb} MB 是常驻占用（如已加载的模型）。`
+  }
+  if (item.util_percent === 0) {
+    return `当前空闲：显存 ${usedMb} MB 是常驻占用（如已加载的模型），没有计算任务时利用率为 0% 属正常。`
+  }
+  return ''
 })
 
 const netRows = computed(() => {
@@ -520,6 +570,7 @@ const consecutive = computed(() => report.value?.consecutive_failures ?? 0)
                   <span>{{ item.label }}</span><b>{{ item.value }}</b>
                 </div>
               </div>
+              <p v-if="gpuIdleHint" class="res-tile-why">{{ gpuIdleHint }}</p>
             </template>
             <p v-else class="res-tile-why">{{ GPU_MISSING_WHY }}</p>
           </div>

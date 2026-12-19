@@ -15,10 +15,12 @@ CPU 与网络都靠两次采样算增量：第一次只有基线（`usage_percen
   - `net`：Windows 走 `iphlpapi.GetIfTable2`，Linux 读 `/proc/net/dev`；取「主用网卡」的
     累计收发字节再算速率，并带上该网卡的出站 IPv4（`ip`）。
     **首次采样、换了一块网卡、或一块已连上的网卡都没有 → `None`**。
-  - `gpu`：先试 NVML（ctypes 直调 `libnvidia-ml`，能拿到 MIG 切分后**每个实例**的显存；
-    实例级利用率驱动不支持，给 `None`）。NVML 不可用时 Windows 退 `nvidia-smi`；
-    Linux 先读 amdgpu 的 sysfs 计数，再退 `nvidia-smi`。都拿不到是 `None`。
+  - `gpu`：Windows 走 NVML（ctypes 直调 `libnvidia-ml`，能拿到 MIG 切分后**每个实例**的显存；
+    实例级利用率驱动不支持，给 `None`），NVML 不可用时退 `nvidia-smi`；Linux 先读 amdgpu 的
+    sysfs 计数，再退 `nvidia-smi`（不用 NVML，原因见 `_gpu()` 注释）。都拿不到是 `None`。
     `None` 的含义是「本机没采到」，不是 0 —— 界面上照此显示。
+    有 nvidia-smi 的机器另有一个后台采样线程（`start_gpu_util_sampler`）：每秒采一次
+    利用率，对外多给「近 10 秒最高值」，避免短请求落在两次页面轮询之间被看成一直 0%。
 """
 
 import ctypes
@@ -63,6 +65,17 @@ _NVML_LIBS = (
     r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
 )
 _MAX_MIG_INSTANCES = 8
+
+# GPU 利用率的滚动窗口：nvidia-smi 报的是「过去约 1 秒」的瞬时值（空闲时就是 0）；
+# 页面每 5 秒才拉一次 /api/resource，短请求很容易落在两次采样之间，看起来像
+# 「明明显存占着、利用率永远是 0%」。后台每秒采一次、保留近 N 秒窗口，对外同时
+# 给瞬时值（util_percent）与窗口内最高值（util_recent_max）。
+_GPU_UTIL_WINDOW_S = 10.0
+_GPU_UTIL_SAMPLE_S = 1.0
+# 样本列表 (monotonic 秒, 利用率%)；由 `_gpu_util_lock` 保护。
+_gpu_util_samples: list[tuple[float, float]] = []
+_gpu_util_lock = threading.Lock()
+_gpu_util_state: dict[str, object] = {"started": False, "stop": None}
 
 
 class _NvmlMemory(ctypes.Structure):
@@ -119,10 +132,44 @@ def _now() -> float:
 
 def _cpu() -> dict:
     data: dict = {"cores": os.cpu_count() or 0}
+    # 逻辑线程数（os.cpu_count）在开超线程时是物理核的 2 倍；Linux 另给物理核数，
+    # 界面才能写成「20 核 40 线程」而不是把 40 线程说成 40 核。
+    if sys.platform != "win32":
+        physical = _safe(_unix_physical_cores)
+        if physical:
+            data["physical_cores"] = physical
     usage = _cpu_usage()
     if usage is not None:
         data["usage_percent"] = usage
     return data
+
+
+def _unix_physical_cores() -> int | None:
+    """物理核数：Linux `/proc/cpuinfo` 里不同的 (physical id, core id) 组合数。
+
+    `os.cpu_count()` 是逻辑线程数（超线程开启时是物理核的 2 倍）；
+    取不到（非 x86 / 字段缺失）返回 `None`，界面回退成只写线程数。
+    """
+    text = _read_text("/proc/cpuinfo")
+    if not text:
+        return None
+    cores: set[tuple[str, str]] = set()
+    physical_id = core_id = ""
+    for line in text.splitlines() + [""]:
+        if not line.strip():
+            if physical_id and core_id:
+                cores.add((physical_id, core_id))
+            physical_id = core_id = ""
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        if key == "physical id":
+            physical_id = value.strip()
+        elif key == "core id":
+            core_id = value.strip()
+    return len(cores) or None
 
 
 def _cpu_usage() -> float | None:
@@ -273,6 +320,10 @@ _HOT_PERCENT = 90
 _SKIP_BLOCK_PREFIXES = ("loop", "ram", "zram", "sr")
 #: 上一次的整盘累计读写字节，用于算增量
 _disk_io_last: dict[str, tuple] = {}
+
+#: 速率采样最小窗口（秒）。页面 5 秒轮询 + 上报线程 + 手动刷新会让相邻两次采样挨得很近，
+#: 0.1 秒的窗口会把一次突发放大成尖峰；窗口不足时沿用上一次速率，且不移动基线。
+_RATE_MIN_WINDOW_S = 2.0
 
 
 def _read_text(path: str) -> str:
@@ -513,15 +564,29 @@ def _pdh_value(handle) -> float | None:
 
 
 def _disk_rate(counters: tuple[int, int] | None) -> dict | None:
-    """两次采样的差值 ÷ 间隔；首次与计数器倒退只记基线，速率给 `None`。"""
+    """两次采样的差值 ÷ 间隔；首次与计数器倒退只记基线，速率给 `None`。
+
+    相邻采样间隔小于 `_RATE_MIN_WINDOW_S`（多客户端轮询/手动刷新）时沿用上一次速率，
+    且不移动基线，等下一次在足够长的区间上重算。
+    """
     if counters is None:
         return None
     read_bytes, write_bytes = counters
     now = _now()
     last = _disk_io_last.get("sample")
-    _disk_io_last["sample"] = (read_bytes, write_bytes, now)
     baseline = {"read_mbps": None, "write_mbps": None, "window_s": 0.0}
+    if last is not None:
+        prev_elapsed = now - last[2]
+        if 0 < prev_elapsed < _RATE_MIN_WINDOW_S:
+            cached = _disk_io_last.get("rate")
+            if cached is not None:
+                return dict(cached)
+            # 还没有足够长的基线窗口（首采后 0.1 秒又来一次）：仍按空基线返回，
+            # 且不移动基线，避免把瞬时抖动算成一个假的短窗口尖峰。
+            return baseline
+    _disk_io_last["sample"] = (read_bytes, write_bytes, now)
     if last is None:
+        _disk_io_last.pop("rate", None)
         return baseline
     elapsed = now - last[2]
     if elapsed <= 0:
@@ -529,12 +594,15 @@ def _disk_rate(counters: tuple[int, int] | None) -> dict | None:
     delta_read = read_bytes - last[0]
     delta_write = write_bytes - last[1]
     if delta_read < 0 or delta_write < 0:
+        _disk_io_last.pop("rate", None)
         return baseline
-    return {
+    rate = {
         "read_mbps": round(delta_read / 1048576.0 / elapsed, 3),
         "write_mbps": round(delta_write / 1048576.0 / elapsed, 3),
         "window_s": round(elapsed, 1),
     }
+    _disk_io_last["rate"] = rate
+    return dict(rate)
 
 
 def _unix_disk_counters() -> tuple[int, int] | None:
@@ -645,12 +713,24 @@ def _pick_primary(entries: list[dict]) -> dict | None:
 
 
 def _net_rate(iface: str, rx: int, tx: int) -> dict:
-    """两次采样的差值 ÷ 间隔。首次或换了网卡只记基线，速率给 `None`。"""
+    """两次采样的差值 ÷ 间隔。首次或换了网卡只记基线，速率给 `None`。
+
+    与 `_disk_rate` 同一条最小窗口规则：间隔 < `_RATE_MIN_WINDOW_S` 时沿用上一次速率。
+    """
     first = {"rx_mbps": None, "tx_mbps": None, "window_s": 0.0}
     now = _now()
     last = _net_last.get("sample")
+    if last is not None and last[0] == iface:
+        prev_elapsed = now - last[3]
+        if 0 < prev_elapsed < _RATE_MIN_WINDOW_S:
+            cached = _net_last.get("rate")
+            if cached is not None:
+                return dict(cached)
+            # 与 _disk_rate 同口径：没有上一次速率可沿用时不移动基线。
+            return first
     _net_last["sample"] = (iface, rx, tx, now)
     if last is None or last[0] != iface:
+        _net_last.pop("rate", None)
         return first
     elapsed = now - last[3]
     if elapsed <= 0:
@@ -660,12 +740,15 @@ def _net_rate(iface: str, rx: int, tx: int) -> dict:
     # 计数器本该只增不减；真出现倒退（驱动重装、32 位老接口回绕）就当基线重来，
     # 不能算出负速率，也不能报一个假的 0。
     if delta_rx < 0 or delta_tx < 0:
+        _net_last.pop("rate", None)
         return first
-    return {
+    rate = {
         "rx_mbps": round(delta_rx / 1048576.0 / elapsed, 3),
         "tx_mbps": round(delta_tx / 1048576.0 / elapsed, 3),
         "window_s": round(elapsed, 1),
     }
+    _net_last["rate"] = rate
+    return dict(rate)
 
 
 def _windows_net_counters() -> list[dict]:
@@ -790,20 +873,101 @@ def _parse_proc_net_dev(text: str) -> list[dict]:
 # ------------------------------------------------------------------ GPU
 
 
+def start_gpu_util_sampler() -> None:
+    """启动后台 GPU 利用率采样线程（有 nvidia-smi 的机器；其它情况安静跳过）。
+
+    为什么要有后台线程：`utilization.gpu` 是「过去约 1 秒有没有 kernel 在跑」的瞬时值，
+    模型加载后空闲时就是 0%；而 /api/resource 是页面 5 秒拉一次，一次几百毫秒到几秒的
+    请求很容易落在两次采样之间。后台每秒采一次、保留近 10 秒窗口，界面就能同时给出
+    「此刻」与「近 10 秒最高」，把「显存常驻 ≠ 正在计算」和「刚刚用过一次」区分开。
+    """
+    if not shutil.which("nvidia-smi"):
+        return
+    with _gpu_util_lock:
+        if _gpu_util_state["started"]:
+            return
+        stop = threading.Event()
+        _gpu_util_state["started"] = True
+        _gpu_util_state["stop"] = stop
+    threading.Thread(
+        target=_gpu_util_loop, args=(stop,), name="apphub-gpu-util", daemon=True
+    ).start()
+
+
+def stop_gpu_util_sampler() -> None:
+    """停掉后台 GPU 利用率采样线程；幂等（未启动时调用也不抛错）。"""
+    with _gpu_util_lock:
+        stop = _gpu_util_state.get("stop")
+        if isinstance(stop, threading.Event):
+            stop.set()
+        _gpu_util_state["started"] = False
+        _gpu_util_state["stop"] = None
+
+
+def _gpu_util_loop(stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            _record_gpu_util(_query_nvidia_smi_util())
+        except Exception:  # noqa: BLE001 - 后台采样失败不能把线程打死
+            logger.debug("GPU 利用率后台采样失败", exc_info=True)
+        stop.wait(_GPU_UTIL_SAMPLE_S)
+
+
+def _query_nvidia_smi_util() -> float | None:
+    """只查利用率的轻量 nvidia-smi 调用（后台线程每秒一次用）。"""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        done = subprocess.run(
+            [exe, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_NVIDIA_SMI_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    line = next((item.strip() for item in done.stdout.splitlines() if item.strip()), "")
+    return _to_float(line)
+
+
+def _record_gpu_util(util: float | None) -> float | None:
+    """记一条利用率样本，返回近 _GPU_UTIL_WINDOW_S 秒内的最高值；没有样本给 None。"""
+    now = _now()
+    with _gpu_util_lock:
+        if util is not None:
+            _gpu_util_samples.append((now, float(util)))
+        cutoff = now - _GPU_UTIL_WINDOW_S
+        while _gpu_util_samples and _gpu_util_samples[0][0] < cutoff:
+            _gpu_util_samples.pop(0)
+        if not _gpu_util_samples:
+            return None
+        return max(value for _, value in _gpu_util_samples)
+
+
 def _gpu() -> dict | None:
     """GPU 名称、利用率与显存；MIG 切分时附每个实例的用量。
 
-    顺序：NVML → （Linux）amdgpu sysfs → nvidia-smi。NVML 是唯一能给出
-    MIG 实例级显存的零依赖通道（`nvidia-smi` 把实例显存记在父卡上）。
+    顺序：Linux 走 amdgpu sysfs → `nvidia-smi` 子进程；Windows 走 NVML → `nvidia-smi`。
+    **Linux 不用 NVML**：驱动 595 下 `nvmlInit_v2()` 会在 apphub 主进程里打开
+    `/dev/nvidia0` 并加载 `libcuda`，导致 `nvidia-smi -mig 1` 报「in use by another
+    client」、`--gpu-reset` 失败——MIG 切换必须保证控制台本身不持有 GPU 句柄。
+    `nvidia-smi` 子进程查完即退，拿不到 MIG 实例级显存但不影响整卡监控。
     **尽力采集，拿不到返回 `None`，不编数字。**
     """
-    gpu = _try_gpu(_gpu_nvml, "nvml")
-    if gpu is not None:
-        return gpu
     if sys.platform != "win32":
         gpu = _try_gpu(_gpu_sysfs, "sysfs")
         if gpu is not None:
             return gpu
+        return _try_gpu(_gpu_nvidia_smi, "nvidia-smi")
+    gpu = _try_gpu(_gpu_nvml, "nvml")
+    if gpu is not None:
+        return gpu
     return _try_gpu(_gpu_nvidia_smi, "nvidia-smi")
 
 
@@ -960,7 +1124,11 @@ def _read_int(path: Path) -> int | None:
 
 
 def _gpu_nvidia_smi() -> dict | None:
-    """`nvidia-smi --query-gpu=...`：找不到命令、超时、非零退出都算失败。"""
+    """`nvidia-smi --query-gpu=...`：找不到命令、超时、非零退出都算失败。
+
+    成功时把这次的利用率也记进滚动窗口，并附上 `util_recent_max` / `util_window_s`
+    （有窗口数据时）；直接用 `_parse_nvidia_smi` 的单测不受影响。
+    """
     exe = shutil.which("nvidia-smi")
     if not exe:
         return None
@@ -979,7 +1147,14 @@ def _gpu_nvidia_smi() -> dict | None:
         return None
     if done.returncode != 0:
         return None
-    return _parse_nvidia_smi(done.stdout)
+    data = _parse_nvidia_smi(done.stdout)
+    if data is None:
+        return None
+    recent_max = _record_gpu_util(data.get("util_percent"))
+    if recent_max is not None:
+        data["util_recent_max"] = recent_max
+        data["util_window_s"] = _GPU_UTIL_WINDOW_S
+    return data
 
 
 def _parse_nvidia_smi(text: str) -> dict | None:

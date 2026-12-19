@@ -134,6 +134,17 @@ describe('资源屏：资源快照', () => {
     wrapper.unmount()
   })
 
+  it('CPU 带物理核数时写「20 核 40 线程」，不把逻辑线程数说成 40 核', async () => {
+    vi.mocked(fetchResource).mockResolvedValue(
+      makeView({ payload: { cpu: { cores: 40, physical_cores: 20, usage_percent: 1.3 } } }),
+    )
+    const wrapper = mountScreen()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('20 核 40 线程 · 使用率 1.3%')
+    wrapper.unmount()
+  })
+
   it('扩展监视带 IP 与网速：一眼看出是哪台机器、跑得多快', async () => {
     vi.mocked(fetchResource).mockResolvedValue(
       makeView({
@@ -261,6 +272,8 @@ describe('资源屏：GPU 与网络', () => {
     expect(text).toContain('nvidia-smi')
     // 采样到的 0% 与「采不到」是两件事：这里必须出现 0%
     expect(text).toContain('0%')
+    // 老采集端没有 util_recent_max：退回瞬时利用率口径（label 叫「利用率」）
+    expect(wrapper.findAll('.res-tile')[0].findAll('.res-tile-row')[0].text()).toContain('利用率')
     expect(text).toContain('134 / 4096 MB')
     expect(text).toContain('以太网')
     expect(text).toContain('0.08 MB/s')
@@ -295,6 +308,65 @@ describe('资源屏：GPU 与网络', () => {
     // 累计量还是照实给，便于判断是刚起来还是跑了很久
     expect(wrapper.text()).toContain('收 2.8 GB · 发 11.9 MB')
     expect(wrapper.text()).toContain('首次采样')
+    wrapper.unmount()
+  })
+
+  it('利用率主口径为「近 10 秒最高」：刚跑过显示 93%，不被瞬时 0% 误导，也不再多一行说明', async () => {
+    vi.mocked(fetchResource).mockResolvedValue(
+      makeView({
+        payload: {
+          gpu: {
+            name: 'NVIDIA A100-PCIE-40GB',
+            util_percent: 0,
+            util_recent_max: 93,
+            util_window_s: 10,
+            mem_used_mb: 32983,
+            mem_total_mb: 40960,
+            source: 'nvidia-smi',
+          },
+        },
+      }),
+    )
+    const wrapper = mountScreen()
+    await flushPromises()
+
+    const tile = wrapper.findAll('.res-tile')[0]
+    const rows = tile.findAll('.res-tile-row').map((row) => row.text())
+    expect(rows[0]).toContain('近 10 秒最高')
+    expect(rows[0]).toContain('93%')
+    // 不再把瞬时 0% 混进主值
+    expect(rows[0]).not.toContain('0%（')
+    // 最近 10 秒有负载 → 不需要「空闲」说明
+    expect(tile.find('.res-tile-why').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('近 10 秒都没算过但显存被占着：主值 0% 并说明「显存常驻不代表在计算」', async () => {
+    vi.mocked(fetchResource).mockResolvedValue(
+      makeView({
+        payload: {
+          gpu: {
+            name: 'NVIDIA A100-PCIE-40GB',
+            util_percent: 0,
+            util_recent_max: 0,
+            util_window_s: 10,
+            mem_used_mb: 32983,
+            mem_total_mb: 40960,
+            source: 'nvidia-smi',
+          },
+        },
+      }),
+    )
+    const wrapper = mountScreen()
+    await flushPromises()
+
+    const tile = wrapper.findAll('.res-tile')[0]
+    const utilRow = tile.findAll('.res-tile-row')[0].text()
+    expect(utilRow).toContain('近 10 秒最高')
+    expect(utilRow).toContain('0%')
+    expect(tile.find('.res-tile-why').text()).toBe(
+      '近 10 秒无计算任务；显存 32983 MB 是常驻占用（如已加载的模型）。',
+    )
     wrapper.unmount()
   })
 
@@ -561,9 +633,10 @@ describe('资源屏：磁盘分区与 GPU 实例', () => {
     wrapper.unmount()
   })
 
-  it('磁盘 gauge 用主分区百分比：一块空的大盘不能把告警摊薄', async () => {
-    // 182 真实形态：/ 用了 8%，另有一块 13.7 TB 的空盘。若按合计算会显示 1%，
-    // 「哪块盘快满」这个告警信号就没了 —— gauge 必须只看清单所在的那块盘。
+  it('磁盘 gauge 用全机分区合计：14 TB 的数据盘要算进来，不再只看主分区', async () => {
+    // 设备真实形态：主分区 / 365.6 GB，但整机还有 13.7 TB 的 /mnt/data。
+    // gauge 报 4 个分区的合计（14.2 TB），不再把整机说成 365.6 GB；
+    // 单块盘快满由上方「磁盘分区」逐条的阈值色承担。
     vi.mocked(fetchResource).mockResolvedValue(
       makeView({
         payload: {
@@ -581,9 +654,12 @@ describe('资源屏：磁盘分区与 GPU 实例', () => {
     await flushPromises()
 
     const gauge = wrapper.findAll('.res-gauge')[2]
-    expect(gauge.text()).toContain('8%')
-    expect(gauge.text()).not.toContain('1%')
-    expect(gauge.find('.res-gauge-detail').text()).toContain('/ · 已用 29 GB / 365.6 GB')
+    expect(gauge.find('.res-gauge-pct').text()).toBe('0.9%')
+    expect(gauge.find('.res-gauge-detail').text()).toBe(
+      '合计 4 个分区 · 已用 124.5 GB / 14.2 TB · 可用 14 TB',
+    )
+    // 全机口径下占用 0.9%：正常档（不再是主分区的 8%）
+    expect(gauge.classes()).toContain('is-normal')
     wrapper.unmount()
   })
 

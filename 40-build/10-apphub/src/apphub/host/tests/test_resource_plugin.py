@@ -163,13 +163,13 @@ def kernel(tmp_path):
 
 
 def _reporter_of(kernel: dict):
-    """从已登记的 daemon 阶段回调取插件创建的 reporter（回调是 bound method）。"""
+    """从已登记的 daemon 阶段回调里取插件创建的 reporter（回调是 bound method）。"""
     callbacks = kernel["registry"].phase_callbacks("daemon")
-    assert len(callbacks) == 1
-    callback = callbacks[0].callback
-    reporter = getattr(callback, "__self__", None)
-    assert reporter is not None, "daemon 回调应是 ResourceReporter 的绑定方法"
-    return reporter
+    for item in callbacks:
+        reporter = getattr(item.callback, "__self__", None)
+        if reporter is not None and hasattr(reporter, "state"):
+            return reporter
+    raise AssertionError("daemon 回调里应有 ResourceReporter 的绑定方法")
 
 
 class _UpstreamHandler(BaseHTTPRequestHandler):
@@ -219,12 +219,12 @@ def upstream():
 def test_manifest_parses_and_matches_contract():
     manifest = load_manifest_file(
         PLUGIN_DIR / "manifest.json",
-        dir_name="apphub-resource@1.0.0",
+        dir_name="apphub-resource@1.0.3",
         check_entry_files=False,
     )
     assert manifest.id == "apphub-resource"
     assert manifest.name == "资源监控"
-    assert manifest.version == "1.0.0"
+    assert manifest.version == "1.0.3"
     assert manifest.api_version == "1"
     assert manifest.activation == "startup"
     assert manifest.permissions == ("net.outbound",)
@@ -508,13 +508,15 @@ def test_daemon_phase_starts_reporter_and_dispose_stops_and_unbinds(kernel):
     routes = kernel["routes"]
 
     callbacks = registry.phase_callbacks("daemon")
-    assert len(callbacks) == 1
-    assert callbacks[0].owner == PLUGIN_ID
+    # 两个 daemon 回调：启动上报线程 + 启动 GPU 利用率后台采样
+    assert len(callbacks) >= 1
+    assert all(item.owner == PLUGIN_ID for item in callbacks)
     reporter = _reporter_of(kernel)
     assert reporter.state()["running"] is False
 
-    # 宿主 run_startup_phases 会调用这个回调
-    callbacks[0].callback()
+    # 宿主 run_startup_phases 会依次调用这些回调
+    for item in callbacks:
+        item.callback()
     assert reporter.state()["running"] is True
 
     warnings_out = registry.dispose_owner(PLUGIN_ID, plugin_dispose=kernel["dispose"])

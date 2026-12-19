@@ -15,6 +15,7 @@ from apphub.plugin_sdk import (
 )
 
 from .http import build_router
+from .telemetry import probe as probe_module
 from .telemetry.probe import snapshot as probe_snapshot
 from .telemetry.reporter import ResourceReporter
 from .telemetry.settings import ResourceSettings
@@ -95,10 +96,13 @@ def register(ctx):
     )
     # 上报线程只在 daemon 阶段启动：recover/reconcile 期间不发任何网络请求。
     ctx.on_phase("daemon", resource_reporter.start)
+    # GPU 利用率后台采样（每秒一次、近 10 秒滚动窗口）：只在检测到 nvidia-smi 时真正启动。
+    ctx.on_phase("daemon", probe_module.start_gpu_util_sampler)
 
     def dispose() -> None:
-        """停上报线程；`stop()` 本身幂等，重复调用不会抛错。"""
+        """停上报线程与 GPU 利用率采样；两者幂等，重复调用都不会抛错。"""
         resource_reporter.stop()
+        probe_module.stop_gpu_util_sampler()
 
     ctx.on_dispose(dispose)
     ctx.log("info", f"资源监控插件已注册：配置 {settings_path}")

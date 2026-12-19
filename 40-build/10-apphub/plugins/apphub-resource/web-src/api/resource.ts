@@ -27,7 +27,10 @@ export interface ResourceConfig {
 }
 
 export interface ResourceCpu {
+  /** 逻辑线程数（`os.cpu_count()`）。 */
   cores: number
+  /** 物理核数（Linux 采得到时给）：`cores` 开超线程时是它的 2 倍；缺省时按只有逻辑数展示。 */
+  physical_cores?: number
   /** 首次采集算不出增量，此时后端不给这个字段（不是给了 0）。 */
   usage_percent?: number
 }
@@ -98,6 +101,13 @@ export interface ResourceGpu {
   mem_total_mb: number | null
   /** 数字从哪来：`nvml`（libnvidia-ml）、`nvidia-smi` 或 Linux 的 `sysfs`。 */
   source: string
+  /**
+   * 近 `util_window_s` 秒内的最高利用率（Linux 后台每秒采样）。
+   * `util_percent` 是瞬时值（空闲就是 0），这项用来区分「此刻空闲」与「刚刚用过」。
+   */
+  util_recent_max?: number | null
+  /** `util_recent_max` 的滚动窗口长度（秒）；后台采样未启动/平台不支持时没有。 */
+  util_window_s?: number
   /** 启用 MIG 时才有：每个切分实例的显存用量。 */
   instances?: ResourceGpuInstance[]
 }
@@ -132,7 +142,7 @@ export interface ResourcePayload {
   cpu: ResourceCpu | null
   mem: ResourceMem | null
   disk: ResourceDisk | null
-  /** 尽力采集：先 NVML，再退 sysfs（Linux）/ nvidia-smi，采不到就是 null（见 `ResourceGpu`）。 */
+  /** 尽力采集：Windows 先 NVML 再退 nvidia-smi；Linux 先 amdgpu sysfs 再退 nvidia-smi；采不到就是 null（见 `ResourceGpu`）。 */
   gpu: ResourceGpu | null
   /** 尽力采集：Windows 走 iphlpapi，Linux 读 /proc/net/dev，采不到就是 null。 */
   net: ResourceNet | null

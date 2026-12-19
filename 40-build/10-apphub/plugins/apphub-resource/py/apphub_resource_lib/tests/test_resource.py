@@ -400,6 +400,14 @@ def clean_net_cache():
     probe._net_last.clear()
 
 
+@pytest.fixture()
+def clean_gpu_util():
+    """GPU 利用率滚动窗口是模块级状态：每条用例前后清空，避免互相污染。"""
+    probe._gpu_util_samples.clear()
+    yield
+    probe._gpu_util_samples.clear()
+
+
 def win32(monkeypatch) -> None:
     monkeypatch.setattr(probe.sys, "platform", "win32")
 
@@ -471,6 +479,40 @@ def test_net_rate_does_not_report_negative_on_counter_regression(clean_net_cache
     assert regressed["tx_mbps"] is None
 
 
+def test_net_rate_short_window_reuses_last_rate(clean_net_cache, monkeypatch):
+    """0.1 秒后的刷新/另一次轮询：窗口不足 2 秒，沿用上一次速率且不移动基线。"""
+    monkeypatch.setattr(probe, "_now", lambda: 10.0)
+    probe._net_rate("eth0", 0, 0)
+    monkeypatch.setattr(probe, "_now", lambda: 12.0)
+    full = probe._net_rate("eth0", 2 * 1048576, 1048576)
+    assert full["window_s"] == 2.0
+
+    monkeypatch.setattr(probe, "_now", lambda: 12.1)
+    short = probe._net_rate("eth0", 2 * 1048576 + 900_000, 1048576)
+    assert short == full
+
+    # 基线仍是 12.0 那次的样本：15.0 时按 3 秒窗口正常重算（rx 3 MiB/3s=1.0，tx 1.5 MiB/3s=0.5）
+    monkeypatch.setattr(probe, "_now", lambda: 15.0)
+    later = probe._net_rate("eth0", 5 * 1048576, 2_621_440)
+    assert later["window_s"] == 3.0
+    assert later["rx_mbps"] == 1.0
+    assert later["tx_mbps"] == 0.5
+
+
+def test_net_rate_short_window_without_cached_rate_keeps_baseline(clean_net_cache, monkeypatch):
+    """首采后很快又来一次（还没有可沿用速率）：不移动基线、不算 0.1 秒尖峰。"""
+    monkeypatch.setattr(probe, "_now", lambda: 10.0)
+    probe._net_rate("eth0", 0, 0)
+    monkeypatch.setattr(probe, "_now", lambda: 10.1)
+    short = probe._net_rate("eth0", 900_000, 0)
+    assert short == {"rx_mbps": None, "tx_mbps": None, "window_s": 0.0}
+
+    monkeypatch.setattr(probe, "_now", lambda: 12.0)
+    later = probe._net_rate("eth0", 2 * 1048576, 0)
+    assert later["window_s"] == 2.0
+    assert later["rx_mbps"] == 1.0
+
+
 def test_net_returns_none_without_any_interface(clean_net_cache, monkeypatch):
     monkeypatch.setattr(probe, "_net_counters", lambda: [])
     assert probe._net() is None
@@ -515,7 +557,7 @@ def test_gpu_returns_none_when_nvidia_smi_missing(monkeypatch):
     assert probe._gpu() is None
 
 
-def test_gpu_parses_nvidia_smi_csv(monkeypatch):
+def test_gpu_parses_nvidia_smi_csv(monkeypatch, clean_gpu_util):
     win32(monkeypatch)
     no_nvml(monkeypatch)
     monkeypatch.setattr(probe.shutil, "which", lambda name: "nvidia-smi")
@@ -529,14 +571,90 @@ def test_gpu_parses_nvidia_smi_csv(monkeypatch):
         "mem_used_mb": 134,
         "mem_total_mb": 4096,
         "source": "nvidia-smi",
+        "util_recent_max": 0.0,
+        "util_window_s": probe._GPU_UTIL_WINDOW_S,
     }
 
 
-def test_gpu_prefers_nvml_over_nvidia_smi(monkeypatch):
+def test_gpu_nvidia_smi_reports_recent_max_within_window(monkeypatch, clean_gpu_util):
+    """瞬时值是 0 但 10 秒内跑过推理：util_recent_max 保留窗口内最高值，不被看成一直空闲。"""
+    win32(monkeypatch)
+    no_nvml(monkeypatch)
+    monkeypatch.setattr(probe.shutil, "which", lambda name: "nvidia-smi")
+    outputs = iter(
+        ["NVIDIA A100-PCIE-40GB, 93, 32983, 40960\n", "NVIDIA A100-PCIE-40GB, 0, 32983, 40960\n"]
+    )
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **k: FakeCompleted(next(outputs)))
+
+    first = probe._gpu()
+    assert first["util_percent"] == 93.0
+    assert first["util_recent_max"] == 93.0
+
+    second = probe._gpu()
+    assert second["util_percent"] == 0.0
+    assert second["util_recent_max"] == 93.0
+    assert second["util_window_s"] == probe._GPU_UTIL_WINDOW_S
+
+
+def test_gpu_util_window_drops_expired_samples(monkeypatch, clean_gpu_util):
+    clock = {"now": 100.0}
+    monkeypatch.setattr(probe, "_now", lambda: clock["now"])
+
+    assert probe._record_gpu_util(88.0) == 88.0
+    clock["now"] = 105.0
+    assert probe._record_gpu_util(0.0) == 88.0
+    clock["now"] = 111.0  # 100.0 的样本已滑出 10 秒窗口
+    assert probe._record_gpu_util(0.0) == 0.0
+
+
+def test_unix_physical_cores_counts_unique_core_pairs(monkeypatch):
+    cpuinfo = "\n\n".join(
+        f"processor\t: {i}\nphysical id\t: 0\ncore id\t\t: {i // 2}" for i in range(8)
+    ) + "\n"
+    monkeypatch.setattr(probe, "_read_text", lambda path: cpuinfo if path == "/proc/cpuinfo" else "")
+
+    assert probe._unix_physical_cores() == 4
+
+
+def test_unix_physical_cores_none_without_fields(monkeypatch):
+    monkeypatch.setattr(probe, "_read_text", lambda path: "processor\t: 0\nmodel name\t: x\n")
+
+    assert probe._unix_physical_cores() is None
+
+
+def test_cpu_reports_physical_cores_on_unix(monkeypatch):
+    monkeypatch.setattr(probe.sys, "platform", "linux")
+    monkeypatch.setattr(probe, "_unix_physical_cores", lambda: 20)
+    monkeypatch.setattr(probe, "_cpu_usage", lambda: None)
+
+    data = probe._cpu()
+
+    assert data["physical_cores"] == 20
+    assert data["cores"] == (probe.os.cpu_count() or 0)
+
+
+def test_gpu_prefers_nvml_over_nvidia_smi_on_windows(monkeypatch):
+    win32(monkeypatch)
     monkeypatch.setattr(probe, "_gpu_nvml", lambda: {"name": "NVIDIA A100", "source": "nvml"})
     monkeypatch.setattr(probe, "_gpu_nvidia_smi", lambda: {"name": "x", "source": "nvidia-smi"})
 
     assert probe._gpu()["source"] == "nvml"
+
+
+def test_gpu_linux_uses_sysfs_then_nvidia_smi_and_never_nvml(monkeypatch):
+    """Linux 不能主动初始化 NVML：MIG 切换要求 apphub 自身不持有 GPU 句柄。"""
+    monkeypatch.setattr(probe.sys, "platform", "linux")
+
+    def nvml_forbidden():
+        raise AssertionError("Linux 路径不应调用 NVML")
+
+    monkeypatch.setattr(probe, "_gpu_nvml", nvml_forbidden)
+    monkeypatch.setattr(probe, "_gpu_sysfs", lambda: {"name": "amdgpu", "source": "sysfs"})
+    monkeypatch.setattr(probe, "_gpu_nvidia_smi", lambda: {"name": "NVIDIA", "source": "nvidia-smi"})
+
+    assert probe._gpu()["source"] == "sysfs"
+    monkeypatch.setattr(probe, "_gpu_sysfs", lambda: None)
+    assert probe._gpu()["source"] == "nvidia-smi"
 
 
 def test_short_mig_name_strips_card_prefix():
@@ -755,6 +873,40 @@ def test_disk_rate_counter_rollback_is_baseline(monkeypatch):
     # 计数器倒退（驱动重装/回绕）不能算出负速率，也不能报假的 0
     assert reset["read_mbps"] is None
     assert reset["write_mbps"] is None
+
+
+def test_disk_rate_short_window_reuses_last_rate(monkeypatch):
+    probe._disk_io_last.clear()
+    monkeypatch.setattr(probe, "_now", lambda: 10.0)
+    probe._disk_rate((0, 0))
+    monkeypatch.setattr(probe, "_now", lambda: 12.0)
+    full = probe._disk_rate((2 * 1048576, 1048576))
+    assert full == {"read_mbps": 1.0, "write_mbps": 0.5, "window_s": 2.0}
+
+    monkeypatch.setattr(probe, "_now", lambda: 12.1)
+    short = probe._disk_rate((2 * 1048576 + 900_000, 1048576))
+    assert short == full
+
+    # 15.0 时按 3 秒窗口重算：读 3 MiB/3s=1.0；写 1.5 MiB/3s=0.5
+    monkeypatch.setattr(probe, "_now", lambda: 15.0)
+    later = probe._disk_rate((5 * 1048576, 2_621_440))
+    assert later["window_s"] == 3.0
+    assert later["read_mbps"] == 1.0
+    assert later["write_mbps"] == 0.5
+
+
+def test_disk_rate_short_window_without_cached_rate_keeps_baseline(monkeypatch):
+    probe._disk_io_last.clear()
+    monkeypatch.setattr(probe, "_now", lambda: 10.0)
+    probe._disk_rate((0, 0))
+    monkeypatch.setattr(probe, "_now", lambda: 10.1)
+    short = probe._disk_rate((900_000, 0))
+    assert short == {"read_mbps": None, "write_mbps": None, "window_s": 0.0}
+
+    monkeypatch.setattr(probe, "_now", lambda: 12.0)
+    later = probe._disk_rate((2 * 1048576, 0))
+    assert later["window_s"] == 2.0
+    assert later["read_mbps"] == 1.0
 
 
 def test_disk_rate_without_counters_is_none():
