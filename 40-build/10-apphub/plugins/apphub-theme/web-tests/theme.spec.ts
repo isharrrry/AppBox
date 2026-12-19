@@ -248,6 +248,28 @@ describe('theme：皮肤与自定义变量覆盖层', () => {
     expect(document.getElementById('apphub-active-skin')).toBeNull()
     clearOverlay()
   })
+
+  it('applyOverlay 把自定义变量 style 放在皮肤样式表 link 之后（含先写变量后切皮肤）', () => {
+    stubSystem(false)
+    initTheme()
+    // 先只有自定义变量：创建 <style>
+    applyOverlay(null, { '--color-bg': '#222222' })
+    const style = document.getElementById('apphub-active-skin') as HTMLStyleElement | null
+    expect(style !== null).toBe(true)
+
+    // 再应用带 cssUrl 的皮肤：<link> 追加到末尾后，函数必须把 <style> 移到 <link> 后面，
+    // 否则同优先级的皮肤 :root 会反向覆盖用户自定义变量。
+    applyOverlay(
+      { id: 'skin', name: '皮肤', cssVariables: { '--color-bg': '#111111' }, cssUrl: './skin.css' },
+      { '--color-bg': '#222222' },
+    )
+    const link = document.getElementById('apphub-skin-link') as HTMLLinkElement | null
+    expect(link !== null).toBe(true)
+    // DOCUMENT_POSITION_PRECEDING(2)：link 在 style 之前，即 style 在 link 之后
+    expect((style!.compareDocumentPosition(link!) & Node.DOCUMENT_POSITION_PRECEDING) !== 0).toBe(true)
+
+    disposeTheme()
+  })
 })
 
 describe('ThemeButton：顶栏主题按钮', () => {
@@ -363,5 +385,57 @@ describe('ThemeButton：顶栏主题按钮', () => {
 
     wrapper.unmount()
     ctx.dispose()
+  })
+
+  it('其它插件广播 theme:appearance-changed 后重新读取设置并应用皮肤', async () => {
+    stubSystem(false)
+    let activeSkin = ''
+    const fetchMock = vi.fn(async (input: unknown, init?: { method?: string }) => {
+      const url = String(input)
+      const method = String(init?.method ?? 'GET').toUpperCase()
+      const body =
+        method === 'GET' && url.includes('/api/plugins/apphub-theme/settings')
+          ? {
+              code: 0,
+              message: 'ok',
+              data: {
+                pluginId: 'apphub-theme',
+                revision: 0,
+                fingerprint: 'fp-0',
+                values: { ...SETTINGS_ENVELOPE.data.values, active_skin_id: activeSkin },
+              },
+            }
+          : SETTINGS_ENVELOPE
+      return { ok: true, status: 200, json: async () => body } as unknown as Response
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const ctx = createPluginContext('apphub-theme')
+    const Host = defineComponent({
+      setup() {
+        provide(PLUGIN_CTX_KEY, ctx)
+        return () => h(ThemeButton)
+      },
+    })
+    const wrapper = mount(Host)
+    await flushPromises()
+    expect(document.getElementById('apphub-active-skin')).toBeNull()
+
+    // 模拟皮肤插件注册皮肤、写入 active_skin_id 后广播刷新事件。
+    activeSkin = 'demo-skin'
+    ctx.theme.registerSkin({
+      id: 'demo-skin',
+      name: '示例皮肤',
+      cssVariables: { '--r-card': '10px' },
+      cssUrl: './demo-skin.css',
+    })
+    emitPluginEvent('theme:appearance-changed')
+    await flushPromises()
+
+    expect(document.getElementById('apphub-active-skin')?.textContent ?? '').toContain('--r-card: 10px;')
+    expect(document.getElementById('apphub-skin-link')?.getAttribute('href')).toBe('./demo-skin.css')
+
+    wrapper.unmount()
+    ctx.dispose()
+    disposeTheme()
   })
 })

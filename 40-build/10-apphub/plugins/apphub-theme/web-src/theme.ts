@@ -206,6 +206,24 @@ export function applyOverlay(
   customTokens?: Record<string, string> | null,
 ): void {
   if (typeof document === 'undefined') return
+  // 先处理皮肤样式表，再写自定义变量 <style>：两者对 :root 同优先级，必须让
+  // #apphub-active-skin 在文档顺序上位于 #apphub-skin-link 之后，用户的 custom_tokens
+  // 才能真正覆盖皮肤变量（否则后加载的皮肤样式表会反向压掉自定义值）。
+  let link = document.getElementById(SKIN_LINK_ID) as HTMLLinkElement | null
+  const cssUrl = typeof skin?.cssUrl === 'string' ? skin.cssUrl.trim() : ''
+  if (cssUrl && /^(\/|\.\/|https?:\/\/)/.test(cssUrl)) {
+    if (!link) {
+      link = document.createElement('link')
+      link.id = SKIN_LINK_ID
+      link.rel = 'stylesheet'
+      document.head.appendChild(link)
+    }
+    if (link.getAttribute('href') !== cssUrl) link.setAttribute('href', cssUrl)
+  } else {
+    link?.remove()
+    link = null
+  }
+
   const merged: Record<string, string> = {
     ...sanitizeCssVariables(skin?.cssVariables),
     ...sanitizeCssVariables(customTokens ?? undefined),
@@ -219,22 +237,12 @@ export function applyOverlay(
       style = document.createElement('style')
       style.id = OVERLAY_STYLE_ID
       document.head.appendChild(style)
+    } else if (link && style.compareDocumentPosition(link) & 4) {
+      // 4 = Node.DOCUMENT_POSITION_FOLLOWING：link 跟在 style 后面，说明 style 在 link 前，
+      // 例如先写过自定义变量再切换皮肤。把 style 移到末尾，恢复「自定义覆盖皮肤」的顺序。
+      document.head.appendChild(style)
     }
     style.textContent = `:root {\n${lines.join('\n')}\n}`
-  }
-
-  let link = document.getElementById(SKIN_LINK_ID) as HTMLLinkElement | null
-  const cssUrl = typeof skin?.cssUrl === 'string' ? skin.cssUrl.trim() : ''
-  if (cssUrl && /^(\/|\.\/|https?:\/\/)/.test(cssUrl)) {
-    if (!link) {
-      link = document.createElement('link')
-      link.id = SKIN_LINK_ID
-      link.rel = 'stylesheet'
-      document.head.appendChild(link)
-    }
-    if (link.getAttribute('href') !== cssUrl) link.setAttribute('href', cssUrl)
-  } else {
-    link?.remove()
   }
 }
 

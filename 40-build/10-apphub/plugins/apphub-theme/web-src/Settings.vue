@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   ApiError,
   Card,
@@ -78,6 +78,8 @@ const skinOptions = computed(() => [
   { id: '', name: '默认皮肤' },
   ...skins.value.map((skin) => ({ id: skin.id, name: skin.name || skin.id })),
 ])
+
+let offAppearance: (() => void) | null = null
 
 function cloneSettings(value: ThemeSettings): ThemeSettings {
   return { ...value, custom_tokens: { ...value.custom_tokens } }
@@ -310,6 +312,16 @@ function removeTokenRow(index: number): void {
 onMounted(() => {
   initTheme()
   void load()
+  // 其它插件的皮肤注册可能晚于本设置页首轮读取：收到
+  // 外观刷新事件时重新扫描皮肤注册表，保证「当前皮肤」下拉能及时列出新皮肤。
+  offAppearance = ctx.events.on('theme:appearance-changed', () => {
+    refreshSkins()
+  })
+})
+
+onBeforeUnmount(() => {
+  offAppearance?.()
+  offAppearance = null
 })
 </script>
 

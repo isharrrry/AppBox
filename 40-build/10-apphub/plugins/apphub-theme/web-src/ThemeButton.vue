@@ -28,6 +28,9 @@ const ctx = usePluginCtx()
 const theme = computed(() => themeView(themeMode.value, resolvedTheme.value))
 
 let offBrand: (() => void) | null = null
+let offAppearance: (() => void) | null = null
+let disposed = false
+let appearanceSeq = 0
 
 function brandFromValues(values: Record<string, any>) {
   return {
@@ -51,6 +54,23 @@ function applyAppearance(values: Record<string, any>): void {
   applyOverlay(skin, tokens)
 }
 
+/**
+ * 其它插件写入皮肤设置后会广播 theme:appearance-changed：
+ * 这里重新读取 apphub-theme 设置并应用覆盖层，避免要求用户刷新整页。
+ */
+async function refreshAppearance(): Promise<void> {
+  const seq = ++appearanceSeq
+  try {
+    const snapshot = await ctx.settings.get()
+    // 卸载或已有更新的刷新请求：丢弃过期响应，避免卸载后重新写回覆盖层、
+    // 或旧设置覆盖刚到达的新设置。
+    if (disposed || seq !== appearanceSeq) return
+    applyAppearance(snapshot?.values ?? {})
+  } catch {
+    // 读取失败保持当前外观，不打扰用户。
+  }
+}
+
 onMounted(async () => {
   // 先用 localStorage / 系统偏好落一次，避免等设置请求期间页面没有 data-theme。
   initTheme()
@@ -59,11 +79,18 @@ onMounted(async () => {
   offBrand = ctx.events.on('theme:brand-changed', (brand) => {
     if (brand && typeof brand === 'object') ctx.brand.apply(brand)
   })
+  offAppearance = ctx.events.on('theme:appearance-changed', () => {
+    void refreshAppearance()
+  })
 
   try {
+    const seq = ++appearanceSeq
     const snapshot = await ctx.settings.get()
+    if (disposed) return
     const values = snapshot?.values ?? {}
-    applyAppearance(values)
+    // 首次读取也纳入 appearanceSeq：若事件触发的 refreshAppearance 已经先返回并应用了
+    // 新皮肤，晚到的旧响应不能再用旧 active_skin_id 把皮肤覆盖/移除。
+    if (seq === appearanceSeq) applyAppearance(values)
     // 只在这里 apply 一次：ctx.brand.apply 每次都会登记一条 resetBrand 清理，绝不放进 watch 反复调用。
     ctx.brand.apply(brandFromValues(values))
   } catch {
@@ -72,8 +99,12 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  appearanceSeq += 1
   offBrand?.()
   offBrand = null
+  offAppearance?.()
+  offAppearance = null
   // 不主动 resetBrand：ctx.dispose 时由 ctx.brand.apply 登记的清理自动恢复默认品牌。
   // 但系统深浅色监听必须移除，否则插件停用后还占着 matchMedia 监听。
   disposeTheme()

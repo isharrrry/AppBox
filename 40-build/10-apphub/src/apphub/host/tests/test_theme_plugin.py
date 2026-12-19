@@ -108,12 +108,12 @@ def _settings_file(tmp_path: Path) -> Path:
 
 # ---------------------------------------------------------------- manifest
 def test_manifest_parses_and_declares_expected_contributions():
-    manifest = parse_manifest(_manifest_raw(), dir_name=f"{PLUGIN_ID}@1.0.0")
+    manifest = parse_manifest(_manifest_raw(), dir_name=f"{PLUGIN_ID}@1.0.1")
 
     assert manifest.schema == 1
     assert manifest.id == PLUGIN_ID
     assert manifest.name == "皮肤样式"
-    assert manifest.version == "1.0.0"
+    assert manifest.version == "1.0.1"
     assert manifest.api_version == "1"
     assert manifest.activation == "startup"
     assert manifest.permissions == ()
