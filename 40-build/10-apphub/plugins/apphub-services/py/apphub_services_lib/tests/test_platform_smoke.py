@@ -5,6 +5,7 @@
 """
 
 import re
+import shutil
 import sys
 import time
 
@@ -33,6 +34,8 @@ def _listening_on(port: int) -> bool:
 
 @pytest.fixture()
 def free_port():
+    if sys.platform != "win32" and not (shutil.which("ss") or shutil.which("lsof")):
+        pytest.skip("精简 Linux 环境缺少 ss/lsof，跳过依赖系统端口枚举的冒烟")
     if _listening_on(PORT):
         pytest.skip(f"{PORT} 已被占用，跳过平台冒烟（不影响其它用例）")
     return PORT

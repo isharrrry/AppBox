@@ -46,7 +46,12 @@ _SW_RESTORE = 9
 
 # 窗口回调：HWND 一律走 void*。声明成默认的 c_int 会在 64 位下把句柄截断成
 # 负的 32 位整数，后续 SetForegroundWindow 拿到的是一个不存在的窗口。
-_WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+# 非 Windows 平台没有 WINFUNCTYPE；做成条件定义，避免跨平台 import 本模块时崩溃。
+_WNDENUMPROC = (
+    ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    if hasattr(ctypes, "WINFUNCTYPE")
+    else None
+)
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
