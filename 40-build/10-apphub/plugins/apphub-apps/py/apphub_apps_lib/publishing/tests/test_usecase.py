@@ -6,7 +6,9 @@ import base64
 import hashlib
 import io
 import json
+import os
 import socket
+import stat
 import threading
 import zipfile
 from contextlib import contextmanager
@@ -573,6 +575,84 @@ def test_push_native_uploads_zip_with_bearer_and_meta(env):
         assert result["protocol"] == "native"
 
 
+def test_push_native_encodes_unicode_source_path(env):
+    service, store, paths, credentials, _, root = env
+    credentials.set("write-ref", "secret-token")
+    with fake_http_server() as (url, captured):
+        insert_source(
+            store,
+            "src-unicode",
+            f"{url}/仓库",
+            protocol="native",
+            write_token_ref="write-ref",
+        )
+        result = service.push("inst-demo", "src-unicode")
+        assert result["source_id"] == "src-unicode"
+        assert captured[0]["path"] == "/%E4%BB%93%E5%BA%93/v1/uploads"
+        assert captured[0]["headers"]["authorization"] == "Bearer secret-token"
+
+
+def test_push_native_cross_origin_redirect_strips_write_credentials(env):
+    service, store, paths, credentials, _, root = env
+    credentials.set("write-ref", "secret-token")
+    target_hits: list[dict[str, str]] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            target_hits.append({key.lower(): value for key, value in self.headers.items()})
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    target_thread.start()
+    target_url = f"http://127.0.0.1:{target.server_address[1]}/v1/uploads"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("Location", target_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+    redirect_thread.start()
+    try:
+        source_url = f"http://127.0.0.1:{redirect.server_address[1]}"
+        insert_source(
+            store,
+            "src-redirect",
+            source_url,
+            protocol="native",
+            write_token_ref="write-ref",
+        )
+        service.push("inst-demo", "src-redirect")
+        assert target_hits, "跨源跳转后的目标服务器应收到请求"
+        assert "authorization" not in target_hits[0]
+        assert "x-app-meta" not in target_hits[0]
+    finally:
+        redirect.shutdown()
+        redirect.server_close()
+        redirect_thread.join(timeout=2)
+        target.shutdown()
+        target.server_close()
+        target_thread.join(timeout=2)
+
+
 def test_push_native_requires_write_token_and_maps_http_error(env):
     service, store, paths, credentials, _, root = env
     with fake_http_server(status=409, body=b'{"ok": false}') as (url, _captured):
@@ -632,6 +712,25 @@ def test_push_appbox_success_keeps_token_out_of_url(env):
         assert b"tok-old" in req["body"]
         assert result["protocol"] == "appbox"
         assert result["source_id"] == "src-old"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 执行位在 Windows 上无法直接验证")
+def test_build_archive_preserves_unix_executable_bit(tmp_path):
+    source = tmp_path / "pkg" / "start.sh"
+    source.parent.mkdir(parents=True)
+    source.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    source.chmod(0o777)  # 组/其他写位应被清掉，执行位要保留
+
+    archive = package_io.build_archive(tmp_path / "pkg", ["start.sh"], tmp_path / "out")
+
+    with zipfile.ZipFile(archive["path"]) as bundle:
+        info = bundle.getinfo("start.sh")
+    mode = (info.external_attr >> 16) & 0o777
+    assert mode & stat.S_IXUSR
+    assert not mode & stat.S_IWGRP
+    assert not mode & stat.S_IWOTH
+
+
 def test_share_config_text_uses_public_url(env):
     service, store, *_ = env
     updated = service.update_settings(

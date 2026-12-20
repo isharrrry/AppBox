@@ -27,6 +27,7 @@ from apphub.plugin_sdk import (
 from .apps.usecase import AppService
 from .capabilities import build_capabilities
 from .deployments.usecase import DeploymentService
+from .dingtalk import DingTalkService
 from .http import (
     build_apps_router,
     build_publishing_router,
@@ -172,11 +173,16 @@ def register(ctx):
         )
 
     apps_service = AppService(sqlite, app_paths, plugin_bridge=plugin_bridge)
-    repository_service = RepositoryService(sqlite, credentials, app_paths)
+    dingtalk_service = DingTalkService(data_root)
+    repository_service = RepositoryService(
+        sqlite, credentials, app_paths, dingtalk=dingtalk_service
+    )
     transfer_service = TransferService(
         sqlite, app_paths, apps_service, repository_service, plugin_bridge=plugin_bridge
     )
-    publishing_service = PublishingService(sqlite, app_paths, credentials)
+    publishing_service = PublishingService(
+        sqlite, app_paths, credentials, dingtalk=dingtalk_service
+    )
     deployment_service = DeploymentService(
         sqlite,
         app_paths,
@@ -270,6 +276,10 @@ def register(ctx):
             publishing_service.stop()
         except Exception:  # noqa: BLE001
             logger.warning("资源服务关闭失败", exc_info=True)
+        try:
+            dingtalk_service.dispose()
+        except Exception:  # noqa: BLE001
+            logger.warning("钉钉授权会话关闭失败", exc_info=True)
         try:
             sqlite.close()
         except Exception:  # noqa: BLE001

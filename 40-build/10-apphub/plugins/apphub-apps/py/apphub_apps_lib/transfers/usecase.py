@@ -538,15 +538,43 @@ class TransferService:
                     speed_bps=speed,
                 )
 
+            download_url = str(row.get("url") or "")
+            download_headers: dict[str, str] = {}
+            source_row = (
+                self._repositories.get_source_raw(str(row.get("source_id") or "")) or {}
+            )
+            if str(source_row.get("protocol") or "").strip().lower() == "dingtalk":
+                # 钉盘下载地址是带时效的临时 URL：每次真正开跑（含暂停恢复/重启续传）
+                # 都用授权重新换一次，避免拿过期地址硬下。
+                resolved = self._repositories.resolve_download(
+                    str(row.get("source_id") or ""),
+                    str(row.get("app_key") or ""),
+                    str(row.get("version") or ""),
+                )
+                download_url = str(resolved.get("url") or "")
+                resolved_size = int(resolved.get("size_bytes") or 0)
+                if resolved_size and not int(row.get("total_bytes") or 0):
+                    self._transfers.update(task_id, total_bytes=resolved_size)
+                raw_headers = resolved.get("headers")
+                if isinstance(raw_headers, dict):
+                    download_headers = {
+                        str(key): str(value)
+                        for key, value in raw_headers.items()
+                        if str(key).strip() and str(value)
+                    }
+
             outcome = download_file(
-                url=str(row.get("url") or ""),
+                url=download_url,
                 part_path=Path(str(row.get("part_path") or "")),
                 target_path=Path(str(row.get("target_path") or "")),
                 control=control,
                 poll_state=poll_state,
                 expected_total=int(row.get("total_bytes") or 0),
                 etag=str(row.get("etag") or ""),
-                token=self._repositories.source_auth_token(str(row["source_id"]), str(row["url"])),
+                token=self._repositories.source_auth_token(
+                    str(row["source_id"]), download_url
+                ),
+                headers=download_headers,
                 progress_cb=progress_cb,
             )
             if outcome.status == "canceled":
@@ -701,11 +729,11 @@ class TransferService:
                     bundle_io.safe_extract_zip(target, staging)
                 except ValueError as exc:
                     raise AppError(CODE_APP_INVALID, f"ZIP 解压失败：{exc}") from exc
-                entry = ""
-                if init_file:
-                    candidate = staging / Path(*init_file.replace("\\", "/").split("/"))
-                    if candidate.is_file():
-                        entry = init_file
+                entry = (
+                    bundle_io.detect_entry_in_dir(staging, preferred=init_file)
+                    if init_file
+                    else ""
+                )
                 if not entry:
                     entry = bundle_io.detect_entry_in_dir(staging)
                 manifest = bundle_io.build_file_manifest(staging)

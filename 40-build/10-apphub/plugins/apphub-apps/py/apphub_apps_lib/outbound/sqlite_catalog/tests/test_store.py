@@ -68,3 +68,33 @@ def test_existing_db_gets_app_last_used_at_column(tmp_path):
     row = store.query_one("SELECT * FROM apps WHERE id = 'a1'")
     assert row["last_used_at"] == 0
     store.close()
+
+
+def test_existing_db_gets_dingtalk_source_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old-sources.sqlite3"
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE sources ("
+        "id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', "
+        "protocol TEXT NOT NULL DEFAULT 'appbox', is_public INTEGER NOT NULL DEFAULT 0, "
+        "read_token_ref TEXT NOT NULL DEFAULT '', write_token_ref TEXT NOT NULL DEFAULT '', "
+        "has_write INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, "
+        "last_ok_at REAL, last_error TEXT NOT NULL DEFAULT '', "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO sources(id, name, url, created_at, updated_at) "
+        "VALUES ('old', '旧源', 'http://127.0.0.1:5090', 1, 1)"
+    )
+    conn.commit()
+    conn.close()
+    store = SqliteStore(path)
+    cols = {row["name"] for row in store.query("PRAGMA table_info(sources)")}
+    assert {"auth_id", "space_id", "space_name", "root_folder_id", "folder_id", "folder_path", "scan_depth"} <= cols
+    row = store.query_one("SELECT * FROM sources WHERE id = 'old'")
+    assert row["auth_id"] == ""
+    assert row["space_id"] == ""
+    assert row["scan_depth"] == 3
+    store.close()

@@ -39,6 +39,13 @@ from apphub_apps_lib.publishing.model import (
 )
 from apphub_apps_lib.publishing.resource_http import RepositoryHttpServer
 from apphub_apps_lib.publishing.storage import PublishingStore
+from apphub_apps_lib.outbound.safe_http import open_safe_url
+from apphub_apps_lib.dingtalk.appitem import (
+    build_appitem_yaml,
+    ensure_single_appitem_document,
+    human_size,
+    parse_appitem_raw,
+)
 from apphub.application.shared.errors import (
     CODE_APP_INVALID,
     CODE_APP_NOT_FOUND,
@@ -50,6 +57,8 @@ from apphub.application.shared.errors import (
     CODE_RESOURCE_OFF,
     AppError,
 )
+from apphub.application.shared.urls import ascii_http_url
+from apphub.plugin_sdk import detect_plugin_bundles
 
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -88,6 +97,11 @@ def _local_ip() -> str:
         return ""
 
 
+def _safe_file_prefix(text: str) -> str:
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(text or "").strip()).strip(" ._")
+    return value[:80]
+
+
 class PublishingService:
     def __init__(
         self,
@@ -100,6 +114,7 @@ class PublishingService:
         server_factory: Callable[[Any, str, int], Any] | None = None,
         max_upload_bytes: int = 512 * 1024 * 1024,
         http_timeout_s: float = 30.0,
+        dingtalk=None,
     ) -> None:
         """构造发布用例。
 
@@ -121,6 +136,7 @@ class PublishingService:
         self._server_factory = server_factory
         self.max_upload_bytes = int(max_upload_bytes)
         self._http_timeout_s = float(http_timeout_s)
+        self._dingtalk = dingtalk
 
         self._listener: Any | None = None
         self._bound_key: tuple[str, int] | None = None
@@ -759,8 +775,10 @@ class PublishingService:
         if source.get("is_public"):
             raise AppError(CODE_PUBLISH_FAILED, "公开源只读，不支持推送", field="source_id")
         protocol = str(source.get("protocol") or "appbox").strip().lower()
-        if protocol not in ("native", "appbox"):
+        if protocol not in ("native", "appbox", "dingtalk"):
             raise AppError(CODE_PUBLISH_FAILED, f"不支持的资源源协议：{protocol}", field="protocol")
+        if protocol == "dingtalk" and self._dingtalk is None:
+            raise AppError(CODE_PUBLISH_FAILED, "钉钉集成未启用，无法推送到钉盘源", field="source_id")
 
         root = Path(str(install.get("install_path") or ""))
         if not root.is_dir():
@@ -780,6 +798,10 @@ class PublishingService:
             zip_path = Path(archive["path"])
             if protocol == "native":
                 remote = self._push_native(source, meta, zip_path)
+            elif protocol == "dingtalk":
+                remote = self._push_dingtalk(
+                    source, install, meta, zip_path, tmp_dir, root
+                )
             else:
                 remote = self._push_appbox(source, meta, zip_path, archive["digest"])
             return {
@@ -808,7 +830,11 @@ class PublishingService:
         meta_header = base64.b64encode(
             json.dumps(meta, ensure_ascii=False).encode("utf-8")
         ).decode("ascii")
-        endpoint = f"{base_url}/v1/uploads"
+        endpoint = ascii_http_url(f"{base_url}/v1/uploads")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise AppError(
+                CODE_PUBLISH_FAILED, "目标资源源地址必须是 HTTP(S)", field="source_id"
+            )
         request = urllib.request.Request(
             endpoint,
             data=data,
@@ -822,7 +848,7 @@ class PublishingService:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._http_timeout_s) as response:
+            with open_safe_url(request, timeout=self._http_timeout_s) as response:
                 text = response.read().decode("utf-8", "replace")
                 try:
                     parsed: Any = json.loads(text) if text.strip() else {}
@@ -841,7 +867,7 @@ class PublishingService:
                 f"推送失败（HTTP {exc.code}）{hint}：{detail}".strip(),
                 field="source_id",
             ) from exc
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError, UnicodeError) as exc:
             raise AppError(
                 CODE_PUBLISH_FAILED, f"推送失败：联系不上目标资源源（{exc}）", field="source_id"
             ) from exc
@@ -864,7 +890,11 @@ class PublishingService:
                 field="write_token",
             )
         # 旧协议端点：token 只放请求头与表单字段，绝不拼进 URL 查询串
-        endpoint = f"{base_url}/uploadfile"
+        endpoint = ascii_http_url(f"{base_url}/uploadfile")
+        if not endpoint.lower().startswith(("http://", "https://")):
+            raise AppError(
+                CODE_PUBLISH_FAILED, "目标资源源地址必须是 HTTP(S)", field="source_id"
+            )
         boundary = f"----apphub{uuid.uuid4().hex}"
         filename = (
             f"{meta.get('app_key', 'app')}_{meta.get('version', '0')}.zip".replace('"', "")
@@ -906,7 +936,7 @@ class PublishingService:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._http_timeout_s) as response:
+            with open_safe_url(request, timeout=self._http_timeout_s) as response:
                 text = response.read().decode("utf-8", "replace")
                 return {"status": int(getattr(response, "status", 200)), "body": text[:1000]}
         except urllib.error.HTTPError as exc:
@@ -927,7 +957,186 @@ class PublishingService:
                 f"旧协议推送失败（HTTP {exc.code}）：{detail}".strip(),
                 field="source_id",
             ) from exc
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError, UnicodeError) as exc:
             raise AppError(
                 CODE_PUBLISH_FAILED, f"推送失败：联系不上目标旧源（{exc}）", field="source_id"
             ) from exc
+
+    def _push_dingtalk(
+        self,
+        source: dict[str, Any],
+        install: dict[str, Any],
+        meta: dict[str, str],
+        zip_path: Path,
+        tmp_dir: Path,
+        install_root: Path,
+    ) -> dict[str, Any]:
+        """推送安装包到钉盘文件夹，并同步生成/更新同名 AppItem yml。"""
+        if self._dingtalk is None:
+            raise AppError(CODE_PUBLISH_FAILED, "钉钉集成未启用", field="source_id")
+        auth_id = str(source.get("auth_id") or "").strip()
+        space_id = str(source.get("space_id") or "").strip()
+        folder_id = str(
+            source.get("folder_id") or source.get("root_folder_id") or ""
+        ).strip()
+        if not auth_id or not folder_id:
+            raise AppError(
+                CODE_PUBLISH_FAILED,
+                "钉盘仓库源缺少钉钉授权或目标文件夹",
+                field="source_id",
+            )
+        app_row = self._pstore.find_app(str(install.get("app_id") or "")) or {}
+        raw_prefix = (
+            str(app_row.get("external_id") or "").strip()
+            or str(app_row.get("name") or "").strip()
+            or str(install.get("name") or "").strip()
+            or str(meta.get("name") or "").strip()
+            or "app"
+        )
+        prefix = _safe_file_prefix(raw_prefix) or "app"
+        version = _safe_file_prefix(str(meta.get("version") or "0.1")) or "0.1"
+        zip_name = f"{prefix}_{version}.zip"
+        yml_name = f"{prefix}_{version}.yml"
+
+        # 先列目标文件夹：同名 zip 一律拒绝覆盖；同名 yml 已存在则读取并合并更新。
+        listing = self._dingtalk.list_folder(auth_id, folder_id)
+        if listing.get("truncated"):
+            raise AppError(
+                CODE_PUBLISH_FAILED,
+                "目标钉盘文件夹数量较多或分页不完整，无法可靠检查同名文件，已停止上传",
+                field="source_id",
+            )
+        entries = listing.get("files") or []
+        existing_zip = next(
+            (item for item in entries if str(item.get("name") or "").lower() == zip_name.lower()),
+            None,
+        )
+        if existing_zip is not None:
+            raise AppError(
+                CODE_PUBLISH_FAILED,
+                f"目标钉盘文件夹已存在同名应用包：{zip_name}，已拒绝覆盖；请先调整版本号或手动处理远端文件",
+                field="source_id",
+            )
+        yml_candidates = {yml_name.lower(), f"{prefix}_{version}.yaml".lower()}
+        existing_yml = next(
+            (
+                item
+                for item in entries
+                if str(item.get("name") or "").lower() in yml_candidates
+            ),
+            None,
+        )
+        if existing_yml is not None:
+            # 已有 .yaml 时沿用原文件名更新，避免再生成一份同名 .yml。
+            yml_name = str(existing_yml.get("name") or yml_name)
+        existing_raw: dict[str, Any] = {}
+        existing_yml_node_id = ""
+        if existing_yml is not None:
+            existing_yml_node_id = str(existing_yml.get("node_id") or "")
+            if not existing_yml_node_id:
+                raise AppError(
+                    CODE_PUBLISH_FAILED,
+                    f"目标钉盘里已有 {yml_name} 但缺少节点 ID，无法安全更新",
+                    field="source_id",
+                )
+            try:
+                existing_text = self._dingtalk.download_text(auth_id, existing_yml_node_id)
+                ensure_single_appitem_document(existing_text)
+                existing_raw = parse_appitem_raw(existing_text)
+            except Exception as exc:  # noqa: BLE001
+                raise AppError(
+                    CODE_PUBLISH_FAILED,
+                    f"读取或校验已有的 {yml_name} 失败，已停止以免破坏原描述：{exc}",
+                    field="source_id",
+                ) from exc
+
+        app_hub_plugin = False
+        try:
+            detected = detect_plugin_bundles(install_root)
+            app_hub_plugin = bool(detected.get("plugins"))
+        except Exception:  # noqa: BLE001 - 插件识别失败不影响普通应用推送
+            app_hub_plugin = False
+
+        yml_text = build_appitem_yaml(
+            name=str(app_row.get("name") or install.get("name") or prefix),
+            uri=prefix,
+            version=version,
+            init_file=str(install.get("entry") or ""),
+            description=str(
+                install.get("description") or app_row.get("description") or ""
+            ),
+            category=str(install.get("category") or app_row.get("category") or ""),
+            size_text=human_size(zip_path.stat().st_size),
+            app_hub_plugin=app_hub_plugin,
+            existing=existing_raw,
+        )
+        yml_path = tmp_dir / "appitem.yml"
+        yml_path.write_text(yml_text, encoding="utf-8")
+
+        zip_result = self._dingtalk.upload_file(
+            auth_id,
+            zip_path,
+            folder_id=folder_id,
+            space_id=space_id,
+            remote_name=zip_name,
+        )
+        zip_node_id = str(zip_result.get("node_id") or "")
+        if not zip_node_id:
+            # 上传回执没带 ID 时再列一次目录核对，绝不假设上传失败或成功。
+            for _ in range(3):
+                time.sleep(0.5)
+                refreshed = self._dingtalk.list_folder(auth_id, folder_id)
+                if refreshed.get("truncated"):
+                    break
+                found = next(
+                    (
+                        item
+                        for item in refreshed.get("files") or []
+                        if str(item.get("name") or "").lower() == zip_name.lower()
+                    ),
+                    None,
+                )
+                if found is not None:
+                    zip_node_id = str(found.get("node_id") or "")
+                    break
+        if not zip_node_id:
+            raise AppError(
+                CODE_PUBLISH_FAILED,
+                f"应用包 {zip_name} 上传回执未包含节点 ID，且补查目录未确认是否已写入（可能已上传）；"
+                "请先到钉盘目标目录确认后再重试，已停止写入 AppItem yml",
+                field="source_id",
+            )
+
+        try:
+            yml_result = self._dingtalk.upload_file(
+                auth_id,
+                yml_path,
+                folder_id=folder_id,
+                space_id=space_id,
+                remote_name=yml_name,
+                overwrite_node_id=existing_yml_node_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - yml 失败要尽力回滚刚上传的 zip
+            rollback_note = "已回滚应用包"
+            try:
+                self._dingtalk.delete_node(auth_id, zip_node_id)
+            except Exception as rollback_exc:  # noqa: BLE001
+                rollback_note = f"回滚应用包失败：{rollback_exc}"
+            raise AppError(
+                CODE_PUBLISH_FAILED,
+                f"同名 AppItem yml 上传失败：{exc}；{rollback_note}",
+                field="source_id",
+            ) from exc
+
+        return {
+            "zip": {
+                "node_id": zip_node_id,
+                "name": zip_name,
+                "size": zip_path.stat().st_size,
+            },
+            "yml": {
+                "node_id": str(yml_result.get("node_id") or existing_yml_node_id),
+                "name": yml_name,
+                "updated": bool(existing_yml_node_id),
+            },
+        }

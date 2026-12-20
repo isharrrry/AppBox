@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS apps (
@@ -63,11 +63,18 @@ CREATE TABLE IF NOT EXISTS sources (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL DEFAULT '',
   url TEXT NOT NULL DEFAULT '',
-  protocol TEXT NOT NULL DEFAULT 'appbox',      -- appbox | native
+  protocol TEXT NOT NULL DEFAULT 'appbox',      -- appbox | native | dingtalk
   is_public INTEGER NOT NULL DEFAULT 0,
   read_token_ref TEXT NOT NULL DEFAULT '',
   write_token_ref TEXT NOT NULL DEFAULT '',
   has_write INTEGER NOT NULL DEFAULT 0,
+  auth_id TEXT NOT NULL DEFAULT '',             -- dingtalk：钉钉授权账号 ID
+  space_id TEXT NOT NULL DEFAULT '',            -- dingtalk：钉盘空间 ID
+  space_name TEXT NOT NULL DEFAULT '',          -- dingtalk：空间显示名
+  root_folder_id TEXT NOT NULL DEFAULT '',      -- dingtalk：空间根目录 nodeId
+  folder_id TEXT NOT NULL DEFAULT '',           -- dingtalk：仓库源根目录 nodeId（空=空间根）
+  folder_path TEXT NOT NULL DEFAULT '',         -- dingtalk：空间内相对路径（展示用）
+  scan_depth INTEGER NOT NULL DEFAULT 3,        -- dingtalk：递归扫描层数（1=仅当前层）
   enabled INTEGER NOT NULL DEFAULT 1,
   last_ok_at REAL,
   last_error TEXT NOT NULL DEFAULT '',
@@ -218,6 +225,22 @@ class SqliteStore:
                 self._conn.execute(
                     "ALTER TABLE apps ADD COLUMN last_used_at REAL NOT NULL DEFAULT 0"
                 )
+            # 钉盘仓库源的扩展列（只增不改，旧库自动补列）。
+            source_columns = {
+                str(row[1])
+                for row in self._conn.execute("PRAGMA table_info(sources)").fetchall()
+            }
+            for column, ddl in (
+                ("auth_id", "TEXT NOT NULL DEFAULT ''"),
+                ("space_id", "TEXT NOT NULL DEFAULT ''"),
+                ("space_name", "TEXT NOT NULL DEFAULT ''"),
+                ("root_folder_id", "TEXT NOT NULL DEFAULT ''"),
+                ("folder_id", "TEXT NOT NULL DEFAULT ''"),
+                ("folder_path", "TEXT NOT NULL DEFAULT ''"),
+                ("scan_depth", "INTEGER NOT NULL DEFAULT 3"),
+            ):
+                if column not in source_columns:
+                    self._conn.execute(f"ALTER TABLE sources ADD COLUMN {column} {ddl}")
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._conn.commit()
 

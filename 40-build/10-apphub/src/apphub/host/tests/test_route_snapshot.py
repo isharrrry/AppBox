@@ -1,6 +1,6 @@
-"""85 条既有路由归属快照（计划 §4.6 对账表 + Task 6.3）。
+"""94 条既有路由归属快照（计划 §4.6 对账表 + Task 6.3）。
 
-壳普通路由 7 条 + services 26 + resource 3 + notes 8 + apps 41 = 85。
+壳普通路由 7 条 + services 26 + resource 3 + notes 8 + apps 50 = 94。
 同时验证：禁用某插件后其槽位立即回 HTTP 200 envelope `6025`（无 307）。
 """
 
@@ -105,6 +105,15 @@ APPS_ROUTES = {
     ("POST", "/api/repositories/config/preview"),
     ("POST", "/api/repositories/config/import"),
     ("POST", "/api/repositories/config/restore"),
+    ("GET", "/api/repositories/dingtalk/accounts"),
+    ("PUT", "/api/repositories/dingtalk/settings"),
+    ("POST", "/api/repositories/dingtalk/accounts/login"),
+    ("GET", "/api/repositories/dingtalk/accounts/login/{session_id}"),
+    ("POST", "/api/repositories/dingtalk/accounts/login/{session_id}/cancel"),
+    ("GET", "/api/repositories/dingtalk/accounts/{account_id}/spaces"),
+    ("GET", "/api/repositories/dingtalk/accounts/{account_id}/folders"),
+    ("POST", "/api/repositories/dingtalk/accounts/{account_id}/spaces/add"),
+    ("DELETE", "/api/repositories/dingtalk/accounts/{account_id}"),
     ("GET", "/api/transfers"),
     ("POST", "/api/transfers/download"),
     ("POST", "/api/transfers/{task_id}/pause"),
@@ -197,11 +206,11 @@ def test_route_snapshot_matches_expected_routes(runtime):
     assert by_plugin["apphub-notes"] == NOTES_ROUTES
     assert len(by_plugin["apphub-notes"]) == 8
     assert by_plugin["apphub-apps"] == APPS_ROUTES
-    assert len(by_plugin["apphub-apps"]) == 41
+    assert len(by_plugin["apphub-apps"]) == 50
 
     all_rows = shell_rows | set().union(*by_plugin.values())
     assert all_rows == EXPECTED_TOTAL
-    assert len(all_rows) == 85
+    assert len(all_rows) == 94
 
 
 def test_each_slot_route_declares_full_match_without_trailing_slash(runtime):

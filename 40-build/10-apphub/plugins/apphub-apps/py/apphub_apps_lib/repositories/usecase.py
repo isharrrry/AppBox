@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -29,6 +30,7 @@ from apphub.application.shared.errors import (
     CODE_BAD_REQUEST,
     CODE_CONFIG_INVALID,
     CODE_NOT_FOUND,
+    CODE_REPO_AUTH,
     CODE_REPO_LOCKED,
     AppError,
 )
@@ -39,10 +41,11 @@ DEFAULT_TOKEN_REF = "repo-default"
 
 
 class RepositoryService:
-    def __init__(self, store, credentials, paths) -> None:
+    def __init__(self, store, credentials, paths, *, dingtalk=None) -> None:
         self._store = store
         self._credentials = credentials
         self._paths = paths
+        self._dingtalk = dingtalk
         self._paths.ensure()
         self._repo = RepositoryStore(store)
         # 同一源并发刷新合并成一次在途请求：第一个线程真正发请求，
@@ -75,6 +78,14 @@ class RepositoryService:
         return any(self._readable(row) for row in enabled)
 
     def _readable(self, source: dict) -> bool:
+        protocol = str(source.get("protocol") or "appbox").strip().lower()
+        if protocol == "dingtalk":
+            return bool(
+                source.get("enabled")
+                and str(source.get("auth_id") or "").strip()
+                and str(source.get("space_id") or source.get("root_folder_id") or "").strip()
+                and str(source.get("folder_id") or source.get("root_folder_id") or "").strip()
+            )
         return bool(source.get("enabled") and (
             source.get("is_public") or self._source_token(source).strip() or self._default_token().strip()
         ))
@@ -91,7 +102,7 @@ class RepositoryService:
         if not self.is_unlocked():
             raise AppError(
                 CODE_REPO_LOCKED,
-                "请先启用仓库，私有源需设置读令牌，公开源请明确勾选匿名访问",
+                "请先启用仓库：私有源需设置读令牌，公开源请明确勾选匿名访问，钉盘源需先添加授权",
                 field="repositories",
             )
 
@@ -122,9 +133,14 @@ class RepositoryService:
         if not isinstance(payload, dict):
             raise AppError(CODE_BAD_REQUEST, "设置必须是对象", field="settings")
         existing_rows = {str(row["id"]): row for row in self._repo.list_sources()}
+        # 凭据变更先暂存，等所有源校验通过且数据库替换成功后再落盘；
+        # 避免后续行校验失败时把仍然有效的旧源令牌提前删掉。
+        cred_sets: dict[str, str] = {}
+        cred_deletes: set[str] = set()
+        default_token_update: str | None = None
 
         if "token" in payload and payload.get("token") is not None:
-            self._credentials.set(DEFAULT_TOKEN_REF, str(payload.get("token") or ""))
+            default_token_update = str(payload.get("token") or "")
 
         if "sources" not in payload or payload.get("sources") is None:
             rows = [dict(row) for row in existing_rows.values()]
@@ -138,13 +154,35 @@ class RepositoryService:
             for index, raw in enumerate(raw_sources, start=1):
                 if not isinstance(raw, dict):
                     raise AppError(CODE_BAD_REQUEST, f"第 {index} 个源必须是对象", field="sources")
+                raw_id = str(raw.get("id") or "").strip()
+                existing_for_protocol = existing_rows.get(raw_id) if raw_id else None
+                protocol = str(
+                    raw.get("protocol")
+                    or (existing_for_protocol.get("protocol") if existing_for_protocol else "appbox")
+                    or "appbox"
+                ).strip().lower()
+                if protocol not in ("appbox", "native", "dingtalk"):
+                    raise AppError(
+                        CODE_BAD_REQUEST,
+                        f"源 {raw_id or index} 的协议不支持：{protocol}",
+                        field="protocol",
+                    )
                 url = str(raw.get("url") or "").strip()
-                if not url:
+                if protocol != "dingtalk" and not url:
                     raise AppError(CODE_BAD_REQUEST, f"第 {index} 个源缺少 url", field="url")
-                source_id = str(raw.get("id") or "").strip()
+                source_id = raw_id
                 if not source_id:
+                    seed = str(
+                        raw.get("name")
+                        or raw.get("space_name")
+                        or url
+                        or raw.get("space_id")
+                        or ""
+                    ).strip()
                     source_id = self._generate_source_id(
-                        str(raw.get("name") or url), url, used_ids
+                        seed,
+                        url or (f"dingtalk-{raw.get('space_id') or 'space'}" if protocol == "dingtalk" else ""),
+                        used_ids,
                     )
                 base_id = source_id
                 suffix = 2
@@ -153,63 +191,145 @@ class RepositoryService:
                     suffix += 1
                 used_ids.add(source_id)
                 existing = existing_rows.get(source_id)
-                protocol = str(
-                    raw.get("protocol")
-                    or (existing.get("protocol") if existing else "appbox")
-                    or "appbox"
-                ).strip().lower()
-                if protocol not in ("appbox", "native"):
-                    raise AppError(
-                        CODE_BAD_REQUEST,
-                        f"源 {source_id} 的协议不支持：{protocol}",
-                        field="protocol",
-                    )
                 name = str(
                     raw.get("name")
+                    or raw.get("space_name")
                     or (existing.get("name") if existing else "")
                     or source_id
                 ).strip()
                 enabled = bool(
                     raw.get("enabled", existing.get("enabled") if existing else True)
                 )
-                is_public = bool(
-                    raw.get("is_public", existing.get("is_public") if existing else False)
-                )
-
-                if is_public:
-                    raw = {**raw, "token": "", "write_token": ""}
-                # 令牌三态：未给键 = 保留；给了空串 = 清除；非空 = 覆盖。
-                if "token" in raw and raw.get("token") is not None:
-                    token_value = str(raw.get("token") or "")
-                    if token_value:
-                        self._credentials.set(f"source-{source_id}", token_value)
-                        read_ref = f"source-{source_id}"
-                    else:
-                        self._credentials.delete(f"source-{source_id}")
-                        read_ref = ""
-                elif existing:
-                    read_ref = str(existing.get("read_token_ref") or "")
-                    if not read_ref and self._credentials.get(f"source-{source_id}"):
-                        read_ref = f"source-{source_id}"
-                else:
+                auth_id = space_id = space_name = ""
+                root_folder_id = folder_id = folder_path = ""
+                scan_depth = 3
+                if protocol == "dingtalk":
+                    auth_id = str(
+                        raw.get("auth_id")
+                        or (existing.get("auth_id") if existing else "")
+                        or ""
+                    ).strip()
+                    space_id = str(
+                        raw.get("space_id")
+                        or (existing.get("space_id") if existing else "")
+                        or ""
+                    ).strip()
+                    space_name = str(
+                        raw.get("space_name")
+                        or (existing.get("space_name") if existing else "")
+                        or ""
+                    ).strip()
+                    root_folder_id = str(
+                        raw.get("root_folder_id")
+                        or (existing.get("root_folder_id") if existing else "")
+                        or ""
+                    ).strip()
+                    folder_id = str(
+                        raw.get("folder_id")
+                        or (existing.get("folder_id") if existing else "")
+                        or ""
+                    ).strip()
+                    folder_path = str(
+                        raw.get("folder_path")
+                        or (existing.get("folder_path") if existing else "")
+                        or ""
+                    ).strip()
+                    if not auth_id:
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            f"源 {source_id} 缺少钉钉授权 auth_id",
+                            field="auth_id",
+                        )
+                    if not (space_id or root_folder_id):
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            f"源 {source_id} 缺少钉盘空间 space_id / root_folder_id",
+                            field="space_id",
+                        )
+                    if not root_folder_id:
+                        root_folder_id = folder_id
+                    if not folder_id:
+                        folder_id = root_folder_id
+                    if not folder_id:
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            f"源 {source_id} 缺少钉盘文件夹 folder_id",
+                            field="folder_id",
+                        )
+                    if (
+                        folder_id != root_folder_id
+                        and not folder_path
+                        and (existing is None or str(existing.get("folder_id") or "") != folder_id)
+                    ):
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            f"源 {source_id} 选择了子目录但缺少从空间根开始的 folder_path",
+                            field="folder_path",
+                        )
+                    if self._dingtalk is not None:
+                        self._dingtalk.get_account_meta(auth_id)
+                    scan_depth = self._parse_scan_depth(
+                        raw.get("scan_depth"),
+                        existing.get("scan_depth") if existing else 3,
+                    )
+                    url = url or f"dingtalk://{space_id or root_folder_id}/{folder_id}"
+                    is_public = False
+                    # 钉盘源不使用仓库令牌；清掉可能残留的旧引用。
+                    old_refs = {
+                        str(existing.get("read_token_ref") or "") if existing else "",
+                        str(existing.get("write_token_ref") or "") if existing else "",
+                        f"source-{source_id}",
+                        f"source-{source_id}-write",
+                    }
+                    for ref in old_refs:
+                        if ref:
+                            cred_sets.pop(ref, None)
+                            cred_deletes.add(ref)
                     read_ref = ""
-
-                if "write_token" in raw and raw.get("write_token") is not None:
-                    write_value = str(raw.get("write_token") or "")
-                    if write_value:
-                        self._credentials.set(f"source-{source_id}-write", write_value)
-                        write_ref = f"source-{source_id}-write"
-                        has_write = 1
-                    else:
-                        self._credentials.delete(f"source-{source_id}-write")
-                        write_ref = ""
-                        has_write = 0
-                elif existing:
-                    write_ref = str(existing.get("write_token_ref") or "")
-                    has_write = int(existing.get("has_write") or 0)
-                else:
                     write_ref = ""
                     has_write = 0
+                else:
+                    is_public = bool(
+                        raw.get("is_public", existing.get("is_public") if existing else False)
+                    )
+                    if is_public:
+                        raw = {**raw, "token": "", "write_token": ""}
+                    # 令牌三态：未给键 = 保留；给了空串 = 清除；非空 = 覆盖。
+                    if "token" in raw and raw.get("token") is not None:
+                        token_value = str(raw.get("token") or "")
+                        if token_value:
+                            cred_deletes.discard(f"source-{source_id}")
+                            cred_sets[f"source-{source_id}"] = token_value
+                            read_ref = f"source-{source_id}"
+                        else:
+                            cred_sets.pop(f"source-{source_id}", None)
+                            cred_deletes.add(f"source-{source_id}")
+                            read_ref = ""
+                    elif existing:
+                        read_ref = str(existing.get("read_token_ref") or "")
+                        if not read_ref and self._credentials.get(f"source-{source_id}"):
+                            read_ref = f"source-{source_id}"
+                    else:
+                        read_ref = ""
+
+                    if "write_token" in raw and raw.get("write_token") is not None:
+                        write_value = str(raw.get("write_token") or "")
+                        if write_value:
+                            cred_deletes.discard(f"source-{source_id}-write")
+                            cred_sets[f"source-{source_id}-write"] = write_value
+                            write_ref = f"source-{source_id}-write"
+                            has_write = 1
+                        else:
+                            cred_sets.pop(f"source-{source_id}-write", None)
+                            cred_deletes.add(f"source-{source_id}-write")
+                            write_ref = ""
+                            has_write = 0
+                    elif existing:
+                        write_ref = str(existing.get("write_token_ref") or "")
+                        has_write = int(existing.get("has_write") or 0)
+                    else:
+                        write_ref = ""
+                        has_write = 0
 
                 rows.append(
                     {
@@ -221,6 +341,13 @@ class RepositoryService:
                         "read_token_ref": read_ref,
                         "write_token_ref": write_ref,
                         "has_write": has_write,
+                        "auth_id": auth_id,
+                        "space_id": space_id,
+                        "space_name": space_name,
+                        "root_folder_id": root_folder_id,
+                        "folder_id": folder_id,
+                        "folder_path": folder_path,
+                        "scan_depth": scan_depth,
                         "enabled": enabled,
                     }
                 )
@@ -234,11 +361,38 @@ class RepositoryService:
             old_write_ref = str(old.get("write_token_ref") or "")
             for ref in {old_ref, old_write_ref, f"source-{source_id}", f"source-{source_id}-write"}:
                 if ref:
-                    self._credentials.delete(ref)
+                    cred_sets.pop(ref, None)
+                    cred_deletes.add(ref)
+
+        for ref in sorted(cred_deletes):
+            self._credentials.delete(ref)
+        for ref, value in cred_sets.items():
+            self._credentials.set(ref, value)
+        if default_token_update is not None:
+            self._credentials.set(DEFAULT_TOKEN_REF, default_token_update)
 
         active_ids = [row["id"] for row in rows if row.get("enabled")]
         self._repo.pause_transfers_for_invalid_sources(active_ids)
         return self.settings()
+
+    @staticmethod
+    def _parse_scan_depth(value: Any, default: Any = 3) -> int:
+        raw = value if value not in (None, "") else default
+        try:
+            depth = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise AppError(
+                CODE_BAD_REQUEST,
+                "钉盘扫描深度必须是 1..5 的整数",
+                field="scan_depth",
+            ) from exc
+        if not (1 <= depth <= 5):
+            raise AppError(
+                CODE_BAD_REQUEST,
+                "钉盘扫描深度必须在 1..5 之间",
+                field="scan_depth",
+            )
+        return depth
 
     @staticmethod
     def _generate_source_id(name: str, url: str, taken: set[str]) -> str:
@@ -366,6 +520,59 @@ class RepositoryService:
             self._repo.mark_source_ok(source_id)
             return {"source_id": source_id, "ok": True, "count": len(items), "error": ""}
 
+        if protocol == "dingtalk":
+            if self._dingtalk is None:
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    "钉钉集成未启用，无法刷新钉盘仓库源",
+                    field="dingtalk",
+                )
+            auth_id = str(source.get("auth_id") or "").strip()
+            start_folder = str(
+                source.get("folder_id") or source.get("root_folder_id") or ""
+            ).strip()
+            depth = int(source.get("scan_depth") or 3)
+            scanned = self._dingtalk.collect_source_items(
+                auth_id, start_folder, depth=depth
+            )
+            if scanned.get("truncated"):
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    "钉盘目录扫描未完整（超过目录/文件数量上限或分页未证明），"
+                    "已保留旧目录缓存；请缩小目录或降低扫描深度后重试",
+                    field="dingtalk",
+                )
+            items = list(scanned.get("items") or [])
+            self._repo.replace_catalog(source_id, items)
+            fingerprint = [
+                (
+                    item.get("app_key"),
+                    item.get("version"),
+                    (item.get("extra") or {}).get("download_node_id"),
+                    (item.get("extra") or {}).get("yml_node_id"),
+                    (item.get("extra") or {}).get("zip_size_bytes"),
+                )
+                for item in items
+            ]
+            content_sha = hashlib.sha256(
+                json.dumps(fingerprint, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            self._repo.upsert_meta(
+                source_id,
+                fetched_at=time.time(),
+                content_sha=content_sha,
+                entry_count=len(items),
+                error="",
+            )
+            self._repo.mark_source_ok(source_id)
+            return {
+                "source_id": source_id,
+                "ok": True,
+                "count": len(items),
+                "error": "",
+                "warnings": list(scanned.get("warnings") or []),
+            }
+
         fetched = repository_client.fetch_appbox_catalog(
             url,
             token,
@@ -468,7 +675,9 @@ class RepositoryService:
             self.refresh(wanted_source)
         page_number = max(1, int(page or 1))
         page_limit = max(1, min(int(page_size or 100), 500))
-        readable_ids = [str(row["id"]) for row in self._repo.list_sources() if self._readable(row)]
+        readable_sources = [row for row in self._repo.list_sources() if self._readable(row)]
+        sources_by_id = {str(row["id"]): row for row in readable_sources}
+        readable_ids = list(sources_by_id)
         rows = self._repo.list_catalog(
             source_ids=readable_ids,
             q=q,
@@ -496,14 +705,13 @@ class RepositoryService:
                     installed=bool(install_id),
                     install_id=install_id,
                     transfer_id=transfer_id,
+                    source=sources_by_id.get(source),
                 )
             )
             if install_id:
                 items[-1]["app_id"] = app_id
         sources_summary = []
-        for row in self._repo.list_sources():
-            if not self._readable(row):
-                continue
+        for row in readable_sources:
             meta = self._repo.get_meta(str(row["id"]))
             sources_summary.append(source_summary_view(row, meta))
         return {
@@ -531,7 +739,19 @@ class RepositoryService:
                 "enabled": bool(row.get("enabled")),
                 "is_public": bool(row.get("is_public")),
             }
-            if include_secrets and not row.get("is_public"):
+            if str(row.get("protocol") or "appbox") == "dingtalk":
+                item.update(
+                    {
+                        "auth_id": str(row.get("auth_id") or ""),
+                        "space_id": str(row.get("space_id") or ""),
+                        "space_name": str(row.get("space_name") or ""),
+                        "root_folder_id": str(row.get("root_folder_id") or ""),
+                        "folder_id": str(row.get("folder_id") or ""),
+                        "folder_path": str(row.get("folder_path") or ""),
+                        "scan_depth": int(row.get("scan_depth") or 3),
+                    }
+                )
+            elif include_secrets and not row.get("is_public"):
                 token = self._source_token(row)
                 write_token = self._source_write_token(row)
                 if token or explicit_empty:
@@ -566,6 +786,12 @@ class RepositoryService:
                     "protocol": str(existing.get("protocol") or "appbox"),
                     "enabled": bool(existing.get("enabled")),
                     "is_public": bool(existing.get("is_public")),
+                    "auth_id": str(existing.get("auth_id") or ""),
+                    "space_id": str(existing.get("space_id") or ""),
+                    "root_folder_id": str(existing.get("root_folder_id") or ""),
+                    "folder_id": str(existing.get("folder_id") or ""),
+                    "folder_path": str(existing.get("folder_path") or ""),
+                    "scan_depth": int(existing.get("scan_depth") or 3),
                 }
                 new_public = {
                     "name": item["name"],
@@ -573,9 +799,23 @@ class RepositoryService:
                     "protocol": item["protocol"],
                     "enabled": bool(item["enabled"]),
                     "is_public": bool(item["is_public"]),
+                    "auth_id": str(item.get("auth_id") or ""),
+                    "space_id": str(item.get("space_id") or ""),
+                    "root_folder_id": str(item.get("root_folder_id") or ""),
+                    "folder_id": str(item.get("folder_id") or ""),
+                    "folder_path": str(item.get("folder_path") or ""),
+                    "scan_depth": int(item.get("scan_depth") or 3),
                 }
                 if old_public != new_public:
                     changed = True
+            if item.get("protocol") == "dingtalk" and self._dingtalk is not None:
+                auth_id = str(item.get("auth_id") or "")
+                try:
+                    self._dingtalk.get_account_meta(auth_id)
+                except AppError:
+                    warnings.append(
+                        f"钉盘源 {source_id} 引用的钉钉授权（{auth_id}）在本机不存在，导入后需重新授权并更新该源"
+                    )
             if item.get("has_token"):
                 current = self._source_token(existing) if existing else ""
                 desired = str(item.get("token") or "")
@@ -616,7 +856,10 @@ class RepositoryService:
         new_sources_no_token = [
             sid
             for sid, item in incoming.items()
-            if sid not in existing_rows and not item.get("has_token") and not item.get("is_public")
+            if sid not in existing_rows
+            and item.get("protocol") != "dingtalk"
+            and not item.get("has_token")
+            and not item.get("is_public")
         ]
         if new_sources_no_token:
             warnings.append(
@@ -660,17 +903,36 @@ class RepositoryService:
         existing_rows = {str(row["id"]): row for row in self._repo.list_sources()}
         new_rows: list[dict] = []
         incoming_ids: set[str] = set()
+        cred_sets: dict[str, str] = {}
+        cred_deletes: set[str] = set()
         for item in parsed["sources"]:
             source_id = str(item["id"])
             incoming_ids.add(source_id)
             existing = existing_rows.get(source_id)
-            if item.get("has_token"):
+            protocol = str(item["protocol"])
+            if protocol == "dingtalk":
+                old_refs = {
+                    str(existing.get("read_token_ref") or "") if existing else "",
+                    str(existing.get("write_token_ref") or "") if existing else "",
+                    f"source-{source_id}",
+                    f"source-{source_id}-write",
+                }
+                for ref in old_refs:
+                    if ref:
+                        cred_sets.pop(ref, None)
+                        cred_deletes.add(ref)
+                read_ref = ""
+                write_ref = ""
+                has_write = 0
+            elif item.get("has_token"):
                 token_value = str(item.get("token") or "")
                 if token_value:
-                    self._credentials.set(f"source-{source_id}", token_value)
+                    cred_deletes.discard(f"source-{source_id}")
+                    cred_sets[f"source-{source_id}"] = token_value
                     read_ref = f"source-{source_id}"
                 else:
-                    self._credentials.delete(f"source-{source_id}")
+                    cred_sets.pop(f"source-{source_id}", None)
+                    cred_deletes.add(f"source-{source_id}")
                     read_ref = ""
             elif existing:
                 read_ref = str(existing.get("read_token_ref") or "")
@@ -679,33 +941,43 @@ class RepositoryService:
             else:
                 read_ref = ""
 
-            if item.get("has_write_token"):
-                write_value = str(item.get("write_token") or "")
-                if write_value:
-                    self._credentials.set(f"source-{source_id}-write", write_value)
-                    write_ref = f"source-{source_id}-write"
-                    has_write = 1
+            if protocol != "dingtalk":
+                if item.get("has_write_token"):
+                    write_value = str(item.get("write_token") or "")
+                    if write_value:
+                        cred_deletes.discard(f"source-{source_id}-write")
+                        cred_sets[f"source-{source_id}-write"] = write_value
+                        write_ref = f"source-{source_id}-write"
+                        has_write = 1
+                    else:
+                        cred_sets.pop(f"source-{source_id}-write", None)
+                        cred_deletes.add(f"source-{source_id}-write")
+                        write_ref = ""
+                        has_write = 0
+                elif existing:
+                    write_ref = str(existing.get("write_token_ref") or "")
+                    has_write = int(existing.get("has_write") or 0)
                 else:
-                    self._credentials.delete(f"source-{source_id}-write")
                     write_ref = ""
                     has_write = 0
-            elif existing:
-                write_ref = str(existing.get("write_token_ref") or "")
-                has_write = int(existing.get("has_write") or 0)
-            else:
-                write_ref = ""
-                has_write = 0
 
             new_rows.append(
                 {
                     "id": source_id,
                     "name": str(item["name"]),
                     "url": str(item["url"]),
-                    "protocol": str(item["protocol"]),
+                    "protocol": protocol,
                     "is_public": bool(item["is_public"]),
                     "read_token_ref": read_ref,
                     "write_token_ref": write_ref,
                     "has_write": has_write,
+                    "auth_id": str(item.get("auth_id") or ""),
+                    "space_id": str(item.get("space_id") or ""),
+                    "space_name": str(item.get("space_name") or ""),
+                    "root_folder_id": str(item.get("root_folder_id") or ""),
+                    "folder_id": str(item.get("folder_id") or ""),
+                    "folder_path": str(item.get("folder_path") or ""),
+                    "scan_depth": int(item.get("scan_depth") or 3),
                     "enabled": bool(item["enabled"]),
                 }
             )
@@ -720,7 +992,12 @@ class RepositoryService:
                 f"source-{source_id}-write",
             }:
                 if ref:
-                    self._credentials.delete(ref)
+                    cred_sets.pop(ref, None)
+                    cred_deletes.add(ref)
+        for ref in sorted(cred_deletes):
+            self._credentials.delete(ref)
+        for ref, value in cred_sets.items():
+            self._credentials.set(ref, value)
         if parsed.get("has_default_token"):
             self._credentials.set(
                 DEFAULT_TOKEN_REF, str(parsed.get("default_token") or "")
@@ -742,6 +1019,8 @@ class RepositoryService:
         source = self._repo.get_source(str(source_id))
         if source is None:
             return ""
+        if str(source.get("protocol") or "appbox").strip().lower() == "dingtalk":
+            return ""
         if source.get("is_public"):
             return ""
         if download_url and (not http_origin(download_url) or http_origin(download_url) != http_origin(source["url"])):
@@ -755,6 +1034,12 @@ class RepositoryService:
             raise AppError(CODE_BAD_REQUEST, "条目必须是对象", field="item")
         source_id = str(payload.get("source_id") or "").strip()
         source = self.require_readable(source_id)
+        if str(source.get("protocol") or "appbox").strip().lower() == "dingtalk":
+            raise AppError(
+                CODE_BAD_REQUEST,
+                "钉盘源不支持手动登记直链条目，请把应用包放到所选钉盘文件夹中",
+                field="source_id",
+            )
         app_key = str(payload.get("app_key") or "").strip()
         version = str(payload.get("version") or "").strip()
         name = str(payload.get("name") or app_key).strip()
@@ -809,6 +1094,7 @@ class RepositoryService:
         """解析下载地址与元数据；禁用源或未解锁时抛 CODE_REPO_LOCKED。"""
         self.require_unlocked()
         source = self.require_readable(str(source_id))
+        protocol = str(source.get("protocol") or "appbox").strip().lower()
         row = self._repo.get_catalog_item(str(source_id), str(app_key), str(version)) or {}
         extra = dict(row.get("extra") or {})
         actual_type = (
@@ -838,11 +1124,52 @@ class RepositoryService:
                 )
             actual_init = normalized_init
         actual_url = str(url or "").strip()
-        if extra.get("manual") and actual_url and actual_url != extra.get("download_url"):
+        size_bytes = int(extra.get("size_bytes") or extra.get("zip_size_bytes") or 0)
+        download_headers: dict[str, str] = {}
+        if protocol == "dingtalk":
+            if actual_url:
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    "钉盘源由授权与文件节点解析下载地址，不接受自定义 URL",
+                    field="url",
+                )
+            node_id = str(extra.get("download_node_id") or "").strip()
+            if not node_id:
+                raise AppError(
+                    CODE_NOT_FOUND,
+                    f"钉盘条目缺少文件节点，请刷新目录后重试：{app_key} {version}",
+                    field="download_node_id",
+                )
+            if self._dingtalk is None:
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    "钉钉集成未启用，无法下载钉盘仓库条目",
+                    field="dingtalk",
+                )
+            resolved = self._dingtalk.download_url(
+                str(source.get("auth_id") or ""), node_id
+            )
+            actual_url = str(resolved.get("url") or "")
+            if not actual_url.lower().startswith(("http://", "https://")):
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    "钉钉返回的下载地址不是 HTTP(S)，已拒绝",
+                    field="url",
+                )
+            if not size_bytes and resolved.get("file_size"):
+                size_bytes = int(resolved.get("file_size") or 0)
+            raw_headers = resolved.get("headers")
+            if isinstance(raw_headers, dict):
+                download_headers = {
+                    str(key): str(value)
+                    for key, value in raw_headers.items()
+                    if str(key).strip() and str(value)
+                }
+        elif extra.get("manual") and actual_url and actual_url != extra.get("download_url"):
             raise AppError(CODE_BAD_REQUEST, "手动条目只能下载已登记的 ZIP 地址", field="url")
-        if not actual_url:
+        if not actual_url and protocol != "dingtalk":
             actual_url = str(extra.get("download_url") or "").strip()
-        if not actual_url:
+        if not actual_url and protocol != "dingtalk":
             if str(source.get("protocol") or "appbox") == "native":
                 digest = str(row.get("digest") or "").strip()
                 if digest:
@@ -879,9 +1206,311 @@ class RepositoryService:
             "init_file": actual_init,
             "item_type": actual_type,
             "digest": str(row.get("digest") or ""),
-            "size_bytes": int(extra.get("size_bytes") or 0),
+            "size_bytes": size_bytes,
             "name": str(row.get("name") or app_key),
             "source_url": str(source.get("url") or ""),
+            "headers": download_headers,
+        }
+
+    # ------------------------------------------------------------- 钉盘授权与仓库源管理
+
+    def _require_dingtalk(self):
+        if self._dingtalk is None:
+            raise AppError(
+                CODE_CONFIG_INVALID,
+                "钉钉集成未启用",
+                field="dingtalk",
+            )
+        return self._dingtalk
+
+    def _auth_source_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in self._repo.list_sources():
+            auth_id = str(row.get("auth_id") or "").strip()
+            if auth_id:
+                counts[auth_id] = counts.get(auth_id, 0) + 1
+        return counts
+
+    @staticmethod
+    def _account_public_view(account: dict, counts: dict[str, int]) -> dict:
+        view = {
+            "id": str(account.get("id") or ""),
+            "corp_id": str(account.get("corp_id") or ""),
+            "corp_name": str(account.get("corp_name") or ""),
+            "user_id": str(account.get("user_id") or ""),
+            "user_name": str(account.get("user_name") or ""),
+            "client_id": str(account.get("client_id") or ""),
+            "status": str(account.get("status") or ""),
+            "last_error": str(account.get("last_error") or ""),
+            "last_checked_at": account.get("last_checked_at"),
+            "created_at": float(account.get("created_at") or 0.0),
+            "updated_at": float(account.get("updated_at") or 0.0),
+        }
+        view["source_count"] = int(counts.get(str(view.get("id") or ""), 0))
+        view["display_name"] = (
+            str(view.get("user_name") or "")
+            or str(view.get("corp_name") or "")
+            or str(view.get("id") or "")
+        )
+        return view
+
+    def dingtalk_accounts(self) -> dict:
+        """授权列表（含 dws 可用性、账号状态与关联仓库源数量）。"""
+        service = self._require_dingtalk()
+        accounts = service.list_accounts(check=True)
+        counts = self._auth_source_counts()
+        return {
+            "settings": service.settings(),
+            "accounts": [self._account_public_view(account, counts) for account in accounts],
+        }
+
+    def update_dingtalk_settings(self, payload: dict) -> dict:
+        service = self._require_dingtalk()
+        service.update_settings(payload)
+        return self.dingtalk_accounts()
+
+    def start_dingtalk_login(self, payload: dict | None = None) -> dict:
+        service = self._require_dingtalk()
+        target = str((payload or {}).get("account_id") or "").strip()
+        if target:
+            service.get_account_meta(target)
+        return service.start_login(target_account_id=target)
+
+    def dingtalk_login_status(self, session_id: str) -> dict:
+        service = self._require_dingtalk()
+        result = service.login_status(session_id)
+        if result.get("status") == "success" and isinstance(result.get("account"), dict):
+            result["account"] = self._account_public_view(
+                result["account"], self._auth_source_counts()
+            )
+        return result
+
+    def cancel_dingtalk_login(self, session_id: str) -> dict:
+        return self._require_dingtalk().cancel_login(session_id)
+
+    def delete_dingtalk_account(self, account_id: str) -> dict:
+        service = self._require_dingtalk()
+        account = service.get_account_meta(account_id)
+        linked = [
+            str(row["id"])
+            for row in self._repo.list_sources()
+            if str(row.get("auth_id") or "") == str(account["id"])
+        ]
+        if linked:
+            raise AppError(
+                CODE_BAD_REQUEST,
+                f"该钉钉授权仍被 {len(linked)} 个仓库源引用（{'、'.join(linked)}），请先删除关联仓库源",
+                field="account_id",
+            )
+        return service.delete_account(str(account["id"]))
+
+    def dingtalk_spaces(self, account_id: str) -> dict:
+        """列出某授权可见的钉盘空间、可读性与已加入仓库源的情况。"""
+        service = self._require_dingtalk()
+        result = service.list_spaces(account_id)
+        sources = self._repo.list_sources()
+        for space in result.get("spaces") or []:
+            space_id = str(space.get("space_id") or "")
+            root_id = str(space.get("root_folder_id") or "")
+            matched = [
+                row
+                for row in sources
+                if str(row.get("protocol") or "") == "dingtalk"
+                and str(row.get("auth_id") or "") == account_id
+                and str(row.get("space_id") or "") == space_id
+            ]
+            space["source_count"] = len(matched)
+            roots = [
+                str(row["id"])
+                for row in matched
+                if str(row.get("folder_id") or row.get("root_folder_id") or "") == root_id
+            ]
+            space["root_source_id"] = roots[0] if roots else ""
+        return result
+
+    def dingtalk_folders(self, account_id: str, folder_id: str) -> dict:
+        return self._require_dingtalk().list_folders(account_id, folder_id)
+
+    @staticmethod
+    def _generate_dingtalk_source_id(
+        space_id: str,
+        folder_id: str,
+        root_folder_id: str,
+        name: str,
+        taken: set[str],
+    ) -> str:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "")).strip("-._").lower()
+        base = slug[:34] if slug else ""
+        if not base or base.isdigit():
+            base = f"dingtalk-{space_id or 'space'}"
+        if folder_id and folder_id != root_folder_id:
+            base = f"{base}-{hashlib.sha1(folder_id.encode('utf-8')).hexdigest()[:6]}"
+        base = base[:40]
+        candidate = base
+        suffix = 2
+        while candidate in taken:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        return candidate
+
+    def dingtalk_add_sources(self, account_id: str, payload: dict) -> dict:
+        """把选中的钉盘空间/子目录加入仓库源列表（重复项返回 duplicates）。"""
+        service = self._require_dingtalk()
+        account = service.get_account_meta(account_id)
+        if not isinstance(payload, dict):
+            raise AppError(CODE_BAD_REQUEST, "参数必须是对象", field="items")
+        items = payload.get("items")
+        if items is None and payload.get("space_id"):
+            items = [payload]
+        if not isinstance(items, list) or not items:
+            raise AppError(CODE_BAD_REQUEST, "请至少选择一个钉盘空间或目录", field="items")
+        spaces_result = service.list_spaces(account["id"])
+        spaces_by_id = {
+            str(space.get("space_id") or ""): space
+            for space in spaces_result.get("spaces") or []
+        }
+        existing_sources = self._repo.list_sources()
+        used_ids = {str(row["id"]) for row in existing_sources}
+        duplicates: list[str] = []
+        new_rows: list[dict] = []
+        for index, raw in enumerate(items, start=1):
+            if not isinstance(raw, dict):
+                raise AppError(CODE_BAD_REQUEST, f"第 {index} 项必须是对象", field="items")
+            space_id = str(raw.get("space_id") or "").strip()
+            space = spaces_by_id.get(space_id)
+            if space is None:
+                raise AppError(
+                    CODE_NOT_FOUND,
+                    f"钉盘空间不存在或当前授权不可见：{space_id}",
+                    field="space_id",
+                )
+            if not space.get("readable"):
+                raise AppError(
+                    CODE_REPO_AUTH,
+                    f"当前授权无权访问空间「{space.get('space_name') or space_id}」："
+                    f"{space.get('error') or '无权限'}",
+                    field="space_id",
+                )
+            root_folder_id = str(space.get("root_folder_id") or "")
+            space_name = str(space.get("space_name") or space_id)
+            folder_id = str(raw.get("folder_id") or "").strip() or root_folder_id
+            folder_path = str(raw.get("folder_path") or "").strip().strip("/")
+            folder_path_given = bool(folder_path)
+            folder_name = str(raw.get("folder_name") or "").strip()
+            if not root_folder_id and not folder_id:
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    f"钉盘空间缺少根目录 ID：{space_name}",
+                    field="folder_id",
+                )
+            if folder_id != root_folder_id:
+                info = service.inspect_node(account["id"], folder_id)
+                info_space = str(info.get("spaceId") or "").strip()
+                if info_space and space_id and info_space != space_id:
+                    raise AppError(
+                        CODE_BAD_REQUEST,
+                        "所选目录不属于该钉盘空间",
+                        field="folder_id",
+                    )
+                info_type = str(info.get("type") or "").upper()
+                info_id = str(info.get("fileId") or info.get("nodeId") or "").strip()
+                if info_type != "FOLDER" or (info_id and info_id != folder_id):
+                    raise AppError(
+                        CODE_BAD_REQUEST,
+                        "所选节点不是文件夹或无法确认目录信息",
+                        field="folder_id",
+                    )
+                folder_name = folder_name or str(info.get("name") or "")
+                if not folder_path:
+                    folder_path = folder_name
+            duplicate = next(
+                (
+                    row
+                    for row in existing_sources
+                    if str(row.get("protocol") or "") == "dingtalk"
+                    and str(row.get("auth_id") or "") == account["id"]
+                    and str(row.get("space_id") or "") == space_id
+                    and str(row.get("folder_id") or row.get("root_folder_id") or "")
+                    == folder_id
+                ),
+                None,
+            )
+            if duplicate is not None:
+                duplicates.append(str(duplicate["id"]))
+                continue
+            if folder_id != root_folder_id and not folder_path_given:
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    f"新增子目录仓库源需要提供从空间根开始的 folder_path：{folder_name or folder_id}",
+                    field="folder_path",
+                )
+            display_name = (
+                str(raw.get("name") or "").strip()
+                or (f"{space_name}/{folder_path}" if folder_path else space_name)
+            )
+            scan_depth = self._parse_scan_depth(raw.get("scan_depth"), 3)
+            source_id = self._generate_dingtalk_source_id(
+                space_id, folder_id, root_folder_id, display_name, used_ids
+            )
+            used_ids.add(source_id)
+            row = {
+                "id": source_id,
+                "name": display_name,
+                "url": f"dingtalk://{space_id or root_folder_id}/{folder_id}",
+                "protocol": "dingtalk",
+                "is_public": False,
+                "read_token_ref": "",
+                "write_token_ref": "",
+                "has_write": 0,
+                "auth_id": account["id"],
+                "space_id": space_id,
+                "space_name": space_name,
+                "root_folder_id": root_folder_id,
+                "folder_id": folder_id,
+                "folder_path": folder_path,
+                "scan_depth": scan_depth,
+                "enabled": True,
+            }
+            new_rows.append(row)
+            existing_sources.append(row)
+        added: list[dict] = []
+        if new_rows:
+            # 全部校验通过后一次性事务写入，避免批量添加中途失败留下半份源。
+            # 写入前重读一次最新源：期间别处新增的同空间/同目录按重复处理，ID 冲突则改名。
+            latest = self._repo.list_sources()
+            latest_ids = {str(row["id"]) for row in latest}
+            insertable: list[dict] = []
+            for row in new_rows:
+                duplicate = next(
+                    (
+                        existing
+                        for existing in latest
+                        if str(existing.get("protocol") or "") == "dingtalk"
+                        and str(existing.get("auth_id") or "") == row["auth_id"]
+                        and str(existing.get("space_id") or "") == row["space_id"]
+                        and str(existing.get("folder_id") or existing.get("root_folder_id") or "")
+                        == row["folder_id"]
+                    ),
+                    None,
+                )
+                if duplicate is not None:
+                    duplicates.append(str(duplicate["id"]))
+                    continue
+                candidate_id = str(row["id"])
+                if candidate_id in latest_ids:
+                    suffix = 2
+                    while f"{candidate_id}-{suffix}" in latest_ids:
+                        suffix += 1
+                    candidate_id = f"{candidate_id}-{suffix}"
+                    row = {**row, "id": candidate_id}
+                latest_ids.add(candidate_id)
+                insertable.append(row)
+                added.append(source_public_view(row, entry_count=0))
+            self._repo.insert_sources(insertable)
+        return {
+            "added": added,
+            "duplicates": duplicates,
+            "settings": self.settings(),
         }
 
 

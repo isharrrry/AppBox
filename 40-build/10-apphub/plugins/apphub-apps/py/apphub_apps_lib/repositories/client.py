@@ -553,12 +553,12 @@ def parse_config_text(text: str) -> dict:
         if not isinstance(item, dict):
             raise AppError(CODE_CONFIG_INVALID, f"第 {index} 个源不是对象", field="config")
         url = str(item.get("url") or "").strip()
-        if not url:
-            raise AppError(CODE_CONFIG_INVALID, f"第 {index} 个源缺少 url", field="config")
         protocol = str(item.get("protocol") or "appbox").strip().lower()
-        if protocol not in ("appbox", "native"):
+        if protocol not in ("appbox", "native", "dingtalk"):
             raise AppError(CODE_CONFIG_INVALID, f"第 {index} 个源协议不支持：{protocol}", field="config")
-        name = str(item.get("name") or url).strip()
+        if protocol != "dingtalk" and not url:
+            raise AppError(CODE_CONFIG_INVALID, f"第 {index} 个源缺少 url", field="config")
+        name = str(item.get("name") or url or item.get("space_name") or item.get("space_id") or "").strip()
         source_id = str(item.get("id") or "").strip()
         if not source_id:
             source_id = _source_id_from(name or url)
@@ -579,9 +579,64 @@ def parse_config_text(text: str) -> dict:
             "token": str(item.get("token") or "") if "token" in item else "",
             "has_write_token": "write_token" in item and item.get("write_token") is not None,
             "write_token": str(item.get("write_token") or "") if "write_token" in item else "",
+            "auth_id": "",
+            "space_id": "",
+            "space_name": "",
+            "root_folder_id": "",
+            "folder_id": "",
+            "folder_path": "",
+            "scan_depth": 3,
         }
         if normalized["is_public"]:
             normalized.update(has_token=True, token="", has_write_token=True, write_token="")
+        if protocol == "dingtalk":
+            auth_id = str(item.get("auth_id") or "").strip()
+            space_id = str(item.get("space_id") or "").strip()
+            root_folder_id = str(item.get("root_folder_id") or "").strip()
+            folder_id = str(item.get("folder_id") or "").strip()
+            if not auth_id:
+                raise AppError(CODE_CONFIG_INVALID, f"第 {index} 个钉盘源缺少 auth_id", field="config")
+            if not (space_id or root_folder_id):
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    f"第 {index} 个钉盘源缺少 space_id / root_folder_id",
+                    field="config",
+                )
+            if not (folder_id or root_folder_id):
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    f"第 {index} 个钉盘源缺少 folder_id / root_folder_id",
+                    field="config",
+                )
+            try:
+                scan_depth = int(item.get("scan_depth") or 3)
+            except (TypeError, ValueError) as exc:
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    f"第 {index} 个钉盘源的 scan_depth 必须是 1..5 的整数",
+                    field="config",
+                ) from exc
+            if not (1 <= scan_depth <= 5):
+                raise AppError(
+                    CODE_CONFIG_INVALID,
+                    f"第 {index} 个钉盘源的 scan_depth 必须是 1..5 的整数",
+                    field="config",
+                )
+            normalized.update(
+                auth_id=auth_id,
+                space_id=space_id,
+                space_name=str(item.get("space_name") or "").strip(),
+                root_folder_id=root_folder_id or folder_id,
+                folder_id=folder_id or root_folder_id,
+                folder_path=str(item.get("folder_path") or "").strip(),
+                scan_depth=scan_depth,
+                # 钉盘源使用隔离授权，不需要也不接受仓库令牌；不把历史令牌写回配置。
+                is_public=False,
+                has_token=False,
+                token="",
+                has_write_token=False,
+                write_token="",
+            )
         sources.append(normalized)
 
     result = {"format": "apphub-config-v1", "sources": sources}

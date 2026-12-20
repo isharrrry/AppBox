@@ -188,6 +188,11 @@ class PublishingStore:
             "SELECT * FROM installs WHERE id = ?", (install_id,)
         )
 
+    def find_app(self, app_id: str) -> dict[str, Any] | None:
+        return self._store.query_one(
+            "SELECT * FROM apps WHERE id = ?", (app_id,)
+        )
+
     def find_source(self, source_id: str) -> dict[str, Any] | None:
         return self._store.query_one(
             "SELECT * FROM sources WHERE id = ?", (source_id,)

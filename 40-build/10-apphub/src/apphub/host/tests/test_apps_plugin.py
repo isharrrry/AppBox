@@ -4,7 +4,7 @@
 `OwnerRegistry` / `RouteRegistry` / `ServiceRegistry` / `CapabilityRegistry` /
 `SlotRegistry` / `EventBus` / `SettingsHub` / `PluginContext` / `ModuleLoader`。
 重点覆盖：
-- 41 条路由与 4 个官方槽前缀绑定、`apphub.service-overlay-source` 端口；
+- 50 条路由与 4 个官方槽前缀绑定、`apphub.service-overlay-source` 端口；
 - 19 个 capability + `repo.unlocked`、危险标记与 confirm 拦截；
 - 服务插件缺失时 deploy 写操作回 6025、preview 仍可算；注册 fake control 后
   `reload_from_overlay` / `stop` 被调用且写 bindings；
@@ -334,7 +334,7 @@ def test_manifest_parses_with_expected_contributions():
 # ---------------------------------------------------------------- 路由与服务端口
 
 
-def test_four_prefixes_bound_with_41_routes_and_overlay_service(kernel):
+def test_four_prefixes_bound_with_50_routes_and_overlay_service(kernel):
     assert set(kernel["routes"].all_prefixes()) == set(OFFICIAL_PREFIXES)
     for prefix in OFFICIAL_PREFIXES:
         assert kernel["routes"].owner_of(prefix) == PLUGIN_ID
@@ -345,11 +345,11 @@ def test_four_prefixes_bound_with_41_routes_and_overlay_service(kernel):
     }
     assert counts == {
         "/api/apps": 16,
-        "/api/repositories": 11,
+        "/api/repositories": 20,
         "/api/transfers": 7,
         "/api/publishing": 7,
     }
-    assert sum(counts.values()) == 41
+    assert sum(counts.values()) == 50
 
     provider = kernel["services"].get(SERVICE_SERVICE_OVERLAY_SOURCE)
     assert provider is not None

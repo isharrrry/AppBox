@@ -27,11 +27,15 @@ class RepositoryStore:
         last_error = str(existing.get("last_error") or "") if existing else str(row.get("last_error") or "")
         self._store.execute(
             "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
-            "has_write, enabled, last_ok_at, last_error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+            "enabled, last_ok_at, last_error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, protocol=excluded.protocol, "
             "is_public=excluded.is_public, read_token_ref=excluded.read_token_ref, "
             "write_token_ref=excluded.write_token_ref, has_write=excluded.has_write, enabled=excluded.enabled, "
+            "auth_id=excluded.auth_id, space_id=excluded.space_id, space_name=excluded.space_name, "
+            "root_folder_id=excluded.root_folder_id, folder_id=excluded.folder_id, "
+            "folder_path=excluded.folder_path, scan_depth=excluded.scan_depth, "
             "updated_at=excluded.updated_at",
             (
                 str(row["id"]),
@@ -42,6 +46,13 @@ class RepositoryStore:
                 str(row.get("read_token_ref") or ""),
                 str(row.get("write_token_ref") or ""),
                 1 if row.get("has_write") else 0,
+                str(row.get("auth_id") or ""),
+                str(row.get("space_id") or ""),
+                str(row.get("space_name") or ""),
+                str(row.get("root_folder_id") or ""),
+                str(row.get("folder_id") or ""),
+                str(row.get("folder_path") or ""),
+                max(1, int(row.get("scan_depth") or 3)),
                 1 if row.get("enabled", True) else 0,
                 last_ok_at,
                 last_error,
@@ -59,7 +70,11 @@ class RepositoryStore:
             # 删除或换址后不能把旧目录、条件 GET 和手动直链带到另一仓库。
             previous = {str(row["id"]): row for row in self.list_sources()}
             changed = [row["id"] for row in rows if row["id"] in previous and any(
-                row.get(key) != previous[row["id"]].get(key) for key in ("url", "protocol")
+                row.get(key) != previous[row["id"]].get(key)
+                for key in (
+                    "url", "protocol", "auth_id", "space_id", "root_folder_id",
+                    "folder_id", "folder_path", "scan_depth",
+                )
             )]
             for source_id in removed + changed:
                 conn.execute("DELETE FROM source_catalog WHERE source_id = ?", (source_id,))
@@ -75,11 +90,15 @@ class RepositoryStore:
                 now = time.time()
                 conn.execute(
                     "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
-                    "has_write, enabled, last_ok_at, last_error, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+                    "enabled, last_ok_at, last_error, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, protocol=excluded.protocol, "
                     "is_public=excluded.is_public, read_token_ref=excluded.read_token_ref, "
                     "write_token_ref=excluded.write_token_ref, has_write=excluded.has_write, enabled=excluded.enabled, "
+                    "auth_id=excluded.auth_id, space_id=excluded.space_id, space_name=excluded.space_name, "
+                    "root_folder_id=excluded.root_folder_id, folder_id=excluded.folder_id, "
+                    "folder_path=excluded.folder_path, scan_depth=excluded.scan_depth, "
                     "updated_at=excluded.updated_at",
                     (
                         str(row["id"]),
@@ -90,6 +109,13 @@ class RepositoryStore:
                         str(row.get("read_token_ref") or ""),
                         str(row.get("write_token_ref") or ""),
                         1 if row.get("has_write") else 0,
+                        str(row.get("auth_id") or ""),
+                        str(row.get("space_id") or ""),
+                        str(row.get("space_name") or ""),
+                        str(row.get("root_folder_id") or ""),
+                        str(row.get("folder_id") or ""),
+                        str(row.get("folder_path") or ""),
+                        max(1, int(row.get("scan_depth") or 3)),
                         1 if row.get("enabled", True) else 0,
                         existing.get("last_ok_at") if existing else row.get("last_ok_at"),
                         str(existing.get("last_error") or "") if existing else str(row.get("last_error") or ""),
@@ -98,6 +124,42 @@ class RepositoryStore:
                     ),
                 )
         return removed
+
+    def insert_sources(self, rows: list[dict]) -> None:
+        """原子追加新源（不改动已有行）；调用方需先完成全部校验并保证 id 不重复。"""
+        if not rows:
+            return
+        now = time.time()
+        with self._store.transaction() as conn:
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
+                    "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+                    "enabled, last_ok_at, last_error, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(row["id"]),
+                        str(row.get("name") or ""),
+                        str(row.get("url") or ""),
+                        str(row.get("protocol") or "appbox"),
+                        1 if row.get("is_public") else 0,
+                        str(row.get("read_token_ref") or ""),
+                        str(row.get("write_token_ref") or ""),
+                        1 if row.get("has_write") else 0,
+                        str(row.get("auth_id") or ""),
+                        str(row.get("space_id") or ""),
+                        str(row.get("space_name") or ""),
+                        str(row.get("root_folder_id") or ""),
+                        str(row.get("folder_id") or ""),
+                        str(row.get("folder_path") or ""),
+                        max(1, int(row.get("scan_depth") or 3)),
+                        1 if row.get("enabled", True) else 0,
+                        row.get("last_ok_at"),
+                        str(row.get("last_error") or ""),
+                        float(row.get("created_at") or now),
+                        float(row.get("updated_at") or now),
+                    ),
+                )
 
     def mark_source_ok(self, source_id: str, when: float | None = None) -> None:
         now = time.time() if when is None else when

@@ -32,8 +32,9 @@ DEFAULT_MAX_UNZIP_FILES = 20000
 BUNDLE_MANIFEST_NAMES = ("apphub.yaml", "apphub.yml")
 
 # 目录入口优先级：启动脚本优先于裸 exe（很多桌面应用目录里有多个 exe，
-# start.bat / start.exe 才是那个“总启动器”）。
-_START_NAMES = (
+# start.bat / start.exe 才是那个“总启动器”）。POSIX 包若同时带 Windows 和
+# Linux 启动器，先选 start.sh，避免把 start.bat 当入口。
+_START_NAMES_WINDOWS = (
     "start.exe",
     "start.bat",
     "start.cmd",
@@ -43,6 +44,42 @@ _START_NAMES = (
     "start.lnk",
     "start.url",
 )
+_START_NAMES_POSIX = (
+    "start.sh",
+    "start.py",
+    "start.exe",
+    "start.bat",
+    "start.cmd",
+    "start.ps1",
+    "start.lnk",
+    "start.url",
+)
+
+
+def _is_posix() -> bool:
+    return os.name != "nt"
+
+
+def _is_executable(path: Path) -> bool:
+    return os.access(path, os.X_OK)
+
+
+def _start_names() -> tuple[str, ...]:
+    return _START_NAMES_POSIX if _is_posix() else _START_NAMES_WINDOWS
+
+
+def is_posix_runnable(path: Path) -> bool:
+    """POSIX 下判断是否为可直接执行的 ELF 或带 shebang 的脚本（需有执行位）。"""
+    if not _is_posix():
+        return False
+    try:
+        if not path.is_file() or not _is_executable(path):
+            return False
+        with path.open("rb") as handle:
+            head = handle.read(4)
+    except OSError:
+        return False
+    return head.startswith(b"\x7fELF") or head.startswith(b"#!")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -88,6 +125,14 @@ def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
     """ZIP 里用 Unix 权限位标记的符号链接：不解压，直接拒绝。"""
     mode = (info.external_attr >> 16) & 0xFFFF
     return stat.S_ISLNK(mode)
+
+
+def _safe_posix_file_mode(raw_mode: int) -> int | None:
+    """从 ZIP 的 Unix 权限位派生安全落盘权限：保留执行/读位，去掉组和其他写位。"""
+    mode = int(raw_mode or 0) & 0o777
+    if not mode:
+        return None
+    return (mode & 0o755) | 0o600
 
 
 def safe_extract_zip(
@@ -151,6 +196,14 @@ def safe_extract_zip(
                             f"ZIP 实际展开大小超过上限 {max_total_bytes} 字节"
                         )
                     dst.write(chunk)
+            if os.name != "nt":
+                # Linux 应用包里的可执行文件/脚本依赖执行位；ZIP 的 DOS 属性没有该位时保持默认。
+                mode = _safe_posix_file_mode((info.external_attr >> 16) & 0xFFFF)
+                if mode is not None:
+                    try:
+                        os.chmod(target, mode)
+                    except OSError:
+                        pass
             extracted.append(relative.as_posix())
 
     return {"files": extracted, "total_bytes": written_total}
@@ -256,13 +309,39 @@ def detect_entry_in_dir(directory: Path, *, preferred: str = "") -> str:
                     return normalized
             except OSError:
                 pass
+            # 入口提示（如 <名称>.exe）也可能在包内子目录：按文件名递归找最浅的一份。
+            target_name = PurePosixPath(normalized).name.lower()
+            matches: list[Path] = []
+            for path in root.rglob("*"):
+                if not path.is_file() or path.name.lower() != target_name:
+                    continue
+                relative_parts = path.relative_to(root).parts
+                if any(
+                    part.lower() in {"node_modules", ".git", "logs", "__pycache__"}
+                    for part in relative_parts[:-1]
+                ):
+                    continue
+                matches.append(path)
+            if matches:
+                matches.sort(
+                    key=lambda item: (
+                        len(item.relative_to(root).parts),
+                        item.relative_to(root).as_posix().lower(),
+                    )
+                )
+                return matches[0].relative_to(root).as_posix()
 
     root_files = _iter_root_files(root)
     by_lower = {path.name.lower(): path for path in root_files}
-    for name in _START_NAMES:
+    for name in _start_names():
         found = by_lower.get(name)
         if found is not None and found.is_file():
             return found.name
+
+    if _is_posix():
+        posix_runnable = [path for path in root_files if is_posix_runnable(path)]
+        if len(posix_runnable) == 1:
+            return posix_runnable[0].name
 
     exes = [path for path in root_files if path.suffix.lower() == ".exe"]
     if len(exes) == 1:
@@ -285,6 +364,17 @@ def detect_entry_in_dir(directory: Path, *, preferred: str = "") -> str:
         recursive_exes.append(path)
     if len(recursive_exes) == 1:
         return recursive_exes[0].relative_to(root).as_posix()
+    if _is_posix():
+        recursive_runnable = [
+            path
+            for path in root.rglob("*")
+            if is_posix_runnable(path)
+            and not any(
+                part.lower() in ignored_dirs for part in path.relative_to(root).parts[:-1]
+            )
+        ]
+        if len(recursive_runnable) == 1:
+            return recursive_runnable[0].relative_to(root).as_posix()
     return ""
 
 
@@ -292,20 +382,44 @@ def detect_zip_entry(zip_path: Path, *, preferred: str = "") -> str:
     """不真正解压，只从 ZIP 条目表里推断入口（给预览/快速判断用）。"""
     try:
         with zipfile.ZipFile(zip_path, "r") as archive:
-            names = [
-                _normalize_zip_name(info.filename).as_posix()
-                for info in archive.infolist()
-                if not info.is_dir()
-            ]
+            names: list[str] = []
+            exec_names: set[str] = set()
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = _normalize_zip_name(info.filename).as_posix()
+                names.append(name)
+                if ((info.external_attr >> 16) & 0o111) and _is_posix():
+                    exec_names.add(name)
     except (OSError, ValueError, zipfile.BadZipFile):
         return ""
     if preferred and preferred in names:
         return preferred
+    if preferred:
+        wanted_name = PurePosixPath(str(preferred).replace("\\", "/")).name.lower()
+        nested = [
+            name
+            for name in names
+            if PurePosixPath(name).name.lower() == wanted_name
+            and not any(
+                part.lower() in {"node_modules", ".git", "logs", "__pycache__"}
+                for part in PurePosixPath(name).parts[:-1]
+            )
+        ]
+        if nested:
+            nested.sort(key=lambda item: (item.count("/"), item.lower()))
+            return nested[0]
     root_names = [name for name in names if "/" not in name]
     by_lower = {name.lower(): name for name in root_names}
-    for name in _START_NAMES:
+    for name in _start_names():
         if name in by_lower:
             return by_lower[name]
+    if _is_posix():
+        root_exec = [
+            name for name in root_names if name in exec_names and not PurePosixPath(name).suffix
+        ]
+        if len(root_exec) == 1:
+            return root_exec[0]
     exes = [name for name in root_names if name.lower().endswith(".exe")]
     if len(exes) == 1:
         return exes[0]
@@ -325,6 +439,19 @@ def detect_zip_entry(zip_path: Path, *, preferred: str = "") -> str:
     ]
     if len(recursive_exes) == 1:
         return recursive_exes[0]
+    if _is_posix():
+        recursive_exec = [
+            name
+            for name in names
+            if name in exec_names
+            and not PurePosixPath(name).suffix
+            and not any(
+                part.lower() in {"node_modules", ".git", "logs", "__pycache__"}
+                for part in PurePosixPath(name).parts[:-1]
+            )
+        ]
+        if len(recursive_exec) == 1:
+            return recursive_exec[0]
     return ""
 
 
@@ -500,6 +627,7 @@ __all__ = [
     "directory_size_bytes",
     "detect_entry_in_dir",
     "detect_zip_entry",
+    "is_posix_runnable",
     "fallback_timestamp_version",
     "read_exe_version",
     "read_bundle_manifest",

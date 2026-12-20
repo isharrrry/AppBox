@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import webbrowser
 import zipfile
@@ -37,6 +38,28 @@ def make_zip(path: Path, files: dict[str, bytes]) -> Path:
         for name, data in files.items():
             archive.writestr(name, data)
     return path
+
+
+def test_safe_posix_file_mode_keeps_exec_but_strips_group_other_write():
+    assert bundle_util._safe_posix_file_mode(0o777) == 0o755
+    assert bundle_util._safe_posix_file_mode(0o644) == 0o644
+    assert bundle_util._safe_posix_file_mode(0) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 执行位在 Windows 上不可直接验证")
+def test_safe_extract_zip_preserves_unix_executable_bit(tmp_path):
+    archive_path = tmp_path / "demo_1.0.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        info = zipfile.ZipInfo("start.sh")
+        info.external_attr = 0o100777 << 16
+        archive.writestr(info, "#!/bin/sh\necho hi\n")
+
+    bundle_util.safe_extract_zip(archive_path, tmp_path / "out")
+
+    mode = (tmp_path / "out" / "start.sh").stat().st_mode
+    assert mode & stat.S_IXUSR
+    assert not mode & stat.S_IWGRP
+    assert not mode & stat.S_IWOTH
 
 
 APPHUB_YAML = """\
@@ -213,6 +236,50 @@ def test_open_exe_uses_structured_argv(tmp_path, monkeypatch):
     assert captured and captured[0]["argv"][0].endswith("tool.exe")
     assert captured[0]["argv"][1:] == ["--port", "8080", "中文 参数"]
     assert captured[0]["cwd"] == result["install"]["install_path"]
+
+
+def test_detect_entry_prefers_posix_start_sh_and_runnable_binary(tmp_path, monkeypatch):
+    (tmp_path / "start.bat").write_text("@echo off\n", encoding="utf-8")
+    (tmp_path / "start.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    monkeypatch.setattr(bundle_util, "_is_posix", lambda: True)
+
+    assert bundle_util.detect_entry_in_dir(tmp_path) == "start.sh"
+
+    (tmp_path / "start.bat").unlink()
+    (tmp_path / "start.sh").unlink()
+    (tmp_path / "DemoApp").write_bytes(b"\x7fELF\x02\x01\x01\x00")
+    monkeypatch.setattr(bundle_util, "_is_executable", lambda path: True)
+    assert bundle_util.detect_entry_in_dir(tmp_path) == "DemoApp"
+
+
+def test_open_start_sh_uses_bin_sh_on_posix(tmp_path, monkeypatch):
+    service, _, _ = make_service(tmp_path)
+    script = tmp_path / "start.sh"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    imported = service.import_app(
+        {
+            "path": str(script),
+            "kind": "copy",
+            "name": "ShellDemo",
+            "version": "1.0",
+            "args": ["--port", "8080"],
+        }
+    )
+    captured: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, argv, cwd=None, **kwargs):
+            captured.append(list(argv))
+
+    monkeypatch.setattr("apphub_apps_lib.apps.usecase._is_posix", lambda: True)
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+
+    opened = service.open_app(imported["app"]["id"])
+
+    assert opened["method"] == "process"
+    assert captured[0][0] == "/bin/sh"
+    assert captured[0][1].endswith("start.sh")
+    assert captured[0][2:] == ["--port", "8080"]
 
 
 def test_activate_version_and_patch_app(tmp_path):

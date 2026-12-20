@@ -1,7 +1,7 @@
-"""仓库与配置的 HTTP 路由（`/api/repositories` 槽，共 11 条）。
+"""仓库与配置的 HTTP 路由（`/api/repositories` 槽，共 20 条）。
 
 相对路径写法：原 `GET /api/repositories` 与 `GET /api/repositories/settings`
-分别落到 `"/"` 与 `"/settings"`；其余端点保持原顺序与参数形状。
+分别落到 `"/"` 与 `"/settings"`；`/dingtalk/*` 是钉盘授权与钉盘仓库源管理端点。
 """
 
 from __future__ import annotations
@@ -28,6 +28,14 @@ class PreviewBody(BaseModel):
 class ImportConfigBody(BaseModel):
     text: str = ""
     confirm: bool = False
+
+
+class DingTalkSettingsBody(BaseModel):
+    dws_path: str | None = None
+
+
+class DingTalkLoginBody(BaseModel):
+    account_id: str | None = None
 
 
 def _truthy(value) -> bool:
@@ -139,6 +147,55 @@ def build_repositories_router(repository_service) -> APIRouter:
     @router.post("/config/restore")
     def restore_config() -> dict:
         return envelope(data=call(repository_service.restore_config, config=True))
+
+    # --------------------------------------------------------- 钉盘授权与钉盘仓库源
+
+    @router.get("/dingtalk/accounts")
+    def list_dingtalk_accounts() -> dict:
+        return envelope(data=call(repository_service.dingtalk_accounts))
+
+    @router.put("/dingtalk/settings")
+    def put_dingtalk_settings(body: DingTalkSettingsBody) -> dict:
+        return envelope(
+            data=call(
+                repository_service.update_dingtalk_settings,
+                body.model_dump(exclude_unset=True),
+                config=True,
+            )
+        )
+
+    @router.post("/dingtalk/accounts/login")
+    def start_dingtalk_login(body: DingTalkLoginBody | None = None) -> dict:
+        payload = body.model_dump(exclude_unset=True) if body else {}
+        return envelope(data=call(repository_service.start_dingtalk_login, payload))
+
+    @router.get("/dingtalk/accounts/login/{session_id}")
+    def get_dingtalk_login(session_id: str) -> dict:
+        return envelope(data=call(repository_service.dingtalk_login_status, session_id))
+
+    @router.post("/dingtalk/accounts/login/{session_id}/cancel")
+    def cancel_dingtalk_login(session_id: str) -> dict:
+        return envelope(data=call(repository_service.cancel_dingtalk_login, session_id))
+
+    @router.get("/dingtalk/accounts/{account_id}/spaces")
+    def list_dingtalk_spaces(account_id: str) -> dict:
+        return envelope(data=call(repository_service.dingtalk_spaces, account_id))
+
+    @router.get("/dingtalk/accounts/{account_id}/folders")
+    def list_dingtalk_folders(account_id: str, folder_id: str = "") -> dict:
+        return envelope(
+            data=call(repository_service.dingtalk_folders, account_id, folder_id)
+        )
+
+    @router.post("/dingtalk/accounts/{account_id}/spaces/add")
+    def add_dingtalk_sources(account_id: str, body: dict = Body(...)) -> dict:
+        return envelope(
+            data=call(repository_service.dingtalk_add_sources, account_id, body)
+        )
+
+    @router.delete("/dingtalk/accounts/{account_id}")
+    def delete_dingtalk_account(account_id: str) -> dict:
+        return envelope(data=call(repository_service.delete_dingtalk_account, account_id))
 
     return router
 

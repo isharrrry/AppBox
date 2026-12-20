@@ -58,6 +58,13 @@ def source_public_view(
         "read_token_mask": mask_token(token),
         "has_write_token": bool(write_token),
         "write_token_mask": mask_token(write_token),
+        "auth_id": str(row.get("auth_id") or ""),
+        "space_id": str(row.get("space_id") or ""),
+        "space_name": str(row.get("space_name") or ""),
+        "root_folder_id": str(row.get("root_folder_id") or ""),
+        "folder_id": str(row.get("folder_id") or ""),
+        "folder_path": str(row.get("folder_path") or ""),
+        "scan_depth": int(row.get("scan_depth") or 3),
         "last_ok_at": row.get("last_ok_at"),
         "last_error": str(row.get("last_error") or ""),
         "stale": bool(stale),
@@ -78,7 +85,24 @@ def source_summary_view(row: dict, meta: dict | None) -> dict:
         "last_error": str(row.get("last_error") or ""),
         "stale": bool(meta.get("error")),
         "entry_count": int(meta.get("entry_count") or 0),
+        "auth_id": str(row.get("auth_id") or ""),
+        "space_id": str(row.get("space_id") or ""),
+        "space_name": str(row.get("space_name") or ""),
+        "folder_id": str(row.get("folder_id") or ""),
+        "folder_path": str(row.get("folder_path") or ""),
+        "scan_depth": int(row.get("scan_depth") or 3),
     }
+
+
+def _clean_posix_path(value: object) -> str:
+    """把路径规整成 `/` 分隔的相对路径；空段与 `.` 忽略。"""
+    text = str(value or "").replace("\\", "/").strip()
+    return "/".join(part for part in text.split("/") if part not in ("", "."))
+
+
+def _join_posix(*parts: object) -> str:
+    cleaned = [_clean_posix_path(part) for part in parts]
+    return "/".join(part for part in cleaned if part)
 
 
 def catalog_item_view(
@@ -87,9 +111,32 @@ def catalog_item_view(
     installed: bool,
     install_id: str,
     transfer_id: str,
+    source: dict | None = None,
 ) -> dict:
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     icon = str(row.get("icon") or "")
+    source_row = source if isinstance(source, dict) else {}
+    protocol = str(source_row.get("protocol") or row.get("protocol") or "appbox")
+    space_name = folder_path = zip_name = full_path = yml_name = source_kind = ""
+    if protocol == "dingtalk":
+        # 钉盘条目的完整路径 = 空间名 + 仓库源起始目录 + 扫描到的子目录 + zip 文件名。
+        # 兼容旧目录缓存：extra 里没有新字段时，从 rel_path 反推目录与文件名。
+        rel_path = _clean_posix_path(extra.get("rel_path") or "")
+        space_name = str(
+            extra.get("space_name")
+            or source_row.get("space_name")
+            or source_row.get("name")
+            or ""
+        ).strip()
+        source_folder = _clean_posix_path(source_row.get("folder_path") or "")
+        rel_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        folder_path = _join_posix(source_folder, rel_dir)
+        zip_name = str(extra.get("zip_name") or "").strip() or (
+            rel_path.rsplit("/", 1)[-1] if rel_path else ""
+        )
+        full_path = _join_posix(space_name, folder_path, zip_name)
+        yml_name = str(extra.get("yml_name") or "").strip()
+        source_kind = str(extra.get("source_kind") or "").strip()
     return {
         "has_icon": len(icon) <= 256 * 1024 and icon.lower().startswith("data:image/"),
         "published_at": extra.get("published_at"),
@@ -112,6 +159,15 @@ def catalog_item_view(
         # 旧 AppBox 目录的可选提示位：前端仓库卡片据此提前显示「含插件」徽标。
         "plugin_hint": bool(extra.get("plugin_hint")),
         "manual": bool((row.get("extra") or {}).get("manual")) if isinstance(row.get("extra"), dict) else False,
+        "rel_path": str(extra.get("rel_path") or ""),
+        # 钉盘源的定位信息（非钉盘源为空串）：让界面无需再拼来源名就能展示完整路径。
+        "protocol": protocol,
+        "space_name": space_name,
+        "folder_path": folder_path,
+        "zip_name": zip_name,
+        "full_path": full_path,
+        "yml_name": yml_name,
+        "source_kind": source_kind,
     }
 
 

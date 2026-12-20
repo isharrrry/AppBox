@@ -1,4 +1,4 @@
-"""4 个官方槽前缀的 41 条路由快照对账（§4.6）+ 最小 envelope 冒烟。"""
+"""4 个官方槽前缀的 50 条路由快照对账（§4.6）+ 最小 envelope 冒烟。"""
 
 from __future__ import annotations
 
@@ -56,6 +56,15 @@ REPOSITORIES_EXPECTED = {
     ("POST", "/config/preview"),
     ("POST", "/config/import"),
     ("POST", "/config/restore"),
+    ("GET", "/dingtalk/accounts"),
+    ("PUT", "/dingtalk/settings"),
+    ("POST", "/dingtalk/accounts/login"),
+    ("GET", "/dingtalk/accounts/login/{session_id}"),
+    ("POST", "/dingtalk/accounts/login/{session_id}/cancel"),
+    ("GET", "/dingtalk/accounts/{account_id}/spaces"),
+    ("GET", "/dingtalk/accounts/{account_id}/folders"),
+    ("POST", "/dingtalk/accounts/{account_id}/spaces/add"),
+    ("DELETE", "/dingtalk/accounts/{account_id}"),
 }
 
 TRANSFERS_EXPECTED = {
@@ -109,7 +118,7 @@ def _build(tmp_path: Path):
     return store, routers
 
 
-def test_route_counts_match_contract_16_11_7_7(tmp_path):
+def test_route_counts_match_contract_16_20_7_7(tmp_path):
     store, routers = _build(tmp_path)
     try:
         apps_router = routers["/api/apps"]
@@ -123,7 +132,7 @@ def test_route_counts_match_contract_16_11_7_7(tmp_path):
         assert _pairs(publishing_router) == PUBLISHING_EXPECTED
 
         assert len(_pairs(apps_router)) == 16
-        assert len(_pairs(repos_router)) == 11
+        assert len(_pairs(repos_router)) == 20
         assert len(_pairs(transfers_router)) == 7
         assert len(_pairs(publishing_router)) == 7
         assert (
@@ -131,7 +140,7 @@ def test_route_counts_match_contract_16_11_7_7(tmp_path):
             + len(_pairs(repos_router))
             + len(_pairs(transfers_router))
             + len(_pairs(publishing_router))
-        ) == 41
+        ) == 50
     finally:
         store.close()
 

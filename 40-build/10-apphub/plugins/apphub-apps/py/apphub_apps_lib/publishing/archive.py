@@ -298,7 +298,16 @@ def build_archive(
                 source = base / rel
                 info = zipfile.ZipInfo(rel, date_time=_ZIP_FIXED_TIME)
                 info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
+                if os.name == "nt":
+                    info.create_system = 0
+                    info.external_attr = 0o644 << 16
+                else:
+                    # Linux 安装目录里的可执行文件/start.sh 发布后再解压仍需执行位；
+                    # 沿用安全解压口径：保留读/执行位，去掉组和其他写位。
+                    raw_mode = source.stat().st_mode & 0o777
+                    safe_mode = ((raw_mode & 0o755) | 0o600) if raw_mode else 0o644
+                    info.create_system = 3
+                    info.external_attr = safe_mode << 16
                 hasher = hashlib.sha256()
                 with source.open("rb") as src, archive.open(info, "w") as dst:
                     while True:

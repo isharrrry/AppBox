@@ -21,7 +21,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from apphub.application.shared.urls import ascii_http_url, open_repository_url
+from apphub.application.shared.urls import ascii_http_url
+
+from ..outbound.safe_http import open_safe_url
 
 USER_AGENT = "apphub/0.1"
 DEFAULT_TIMEOUT = 15.0
@@ -215,6 +217,7 @@ def download_file(
     expected_total: int = 0,
     etag: str = "",
     token: str = "",
+    headers: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     chunk_size: int = CHUNK_SIZE,
     progress_interval: float = 0.2,
@@ -242,22 +245,40 @@ def download_file(
     etag_value = str(etag or "")
     total = 0
     response = None
+    extra_headers = {
+        str(key): str(value)
+        for key, value in (headers or {}).items()
+        if str(key).strip()
+        and str(value)
+        and str(key).strip().lower()
+        not in (
+            "user-agent",
+            "accept-encoding",
+            "range",
+            "if-range",
+            # 显式 token 优先；没有 token 时允许 dws 签名头自带的 Authorization 透传。
+            *(("authorization",) if token else ()),
+        )
+    }
 
     # 最多两次：首次带 Range，若服务端忽略/范围无效则从 0 重下一次。
     for attempt in range(3):
-        headers = {
+        request_headers = {
             "User-Agent": USER_AGENT,
             "Accept-Encoding": "identity",
+            **extra_headers,
         }
         if offset > 0:
-            headers["Range"] = f"bytes={offset}-"
+            request_headers["Range"] = f"bytes={offset}-"
             if etag_value:
-                headers["If-Range"] = etag_value
-        request = urllib.request.Request(ascii_http_url(http_url), headers=headers, method="GET")
+                request_headers["If-Range"] = etag_value
+        request = urllib.request.Request(
+            ascii_http_url(http_url), headers=request_headers, method="GET"
+        )
         if token:
             request.add_unredirected_header("Authorization", f"Bearer {token}")
         try:
-            response = open_repository_url(request, timeout=timeout)
+            response = open_safe_url(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             exc.close()
             if exc.code == 416 and offset > 0:

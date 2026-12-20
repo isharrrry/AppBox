@@ -43,8 +43,12 @@ _START_SCRIPTS = {
     ".bat": "file",
     ".cmd": "file",
     ".ps1": "file",
-    ".sh": "file",
+    ".sh": "shell",
 }
+
+
+def _is_posix() -> bool:
+    return os.name != "nt"
 
 
 def _ci_get(mapping: Any, *names: str, default: Any = "") -> Any:
@@ -1106,17 +1110,26 @@ class AppService:
         suffix = target.suffix.lower()
         args = parse_args(str(install_row.get("args_json") or "[]"))
         kind = _START_SCRIPTS.get(suffix, "file")
+        if kind == "file" and bundle_io.is_posix_runnable(target):
+            # Linux 常见无扩展 ELF（如 DemoApp）：不能按普通文件交给 xdg-open，直接执行。
+            kind = "exe"
         if kind == "url":
             url = self._read_url_shortcut(target)
             if not url:
                 raise AppError(CODE_APP_INVALID, f"URL 快捷方式缺少地址：{target}", field="entry")
             webbrowser.open(url)
             return "url", url
+        if kind == "shell" and not _is_posix():
+            self._open_with_desktop(target)
+            return "file", str(target)
         if kind == "file":
             self._open_with_desktop(target)
             return "file", str(target)
 
-        if kind == "python":
+        if kind == "shell":
+            # POSIX 下直接执行脚本可能缺 shebang/执行位；统一交给 /bin/sh 更可靠。
+            argv = ["/bin/sh", str(target), *args]
+        elif kind == "python":
             argv = [sys.executable, str(target), *args]
         elif kind == "node":
             argv = ["node", str(target), *args]
