@@ -1,12 +1,12 @@
 # apphub API 契约（业务端点 + 壳管理 API）
 
-本文件是 apphub 的 HTTP 接口总表：§1~§5 共 85 条业务端点，§6 起补充插件化后的壳管理 API、健康检查、事件门面、插件静态资源与错误码。实现口径以 [《插件契约》](插件契约.md) 为准，关键设计取舍见 [《设计决策记录》](设计决策记录.md)。
+本文件是 apphub 的 HTTP 接口总表：§1~§5 共 94 条业务端点，§6 起补充插件化后的壳管理 API、健康检查、事件门面、插件静态资源与错误码。实现口径以 [《插件契约》](插件契约.md) 为准，关键设计取舍见 [《设计决策记录》](设计决策记录.md)。
 
 ## 0. 共性约定
 
 - 响应 envelope：`{code: 0, message: "ok", data: ..., trace_id: "..."}`；业务错误仍回 HTTP 200，靠非 0 `code` 区分（由 `src/apphub/application/shared/errors.py` 定义），`AppError` 由 `adapters/inbound/shell_http/app.py` 的统一异常处理转 envelope。未捕获异常回 HTTP 500 + `code=6999`。
 - 控制台鉴权：由壳中间件统一拦截，除 `/api/auth/status`、`/api/auth/login` 外的 `/api/*` 都要过门；请求头 `X-AppHub-Token`（兼容 `X-DeployHub-Token`），`?token=` 仅作兼容；两头同时出现且值不同回 `6013`。CORS 只放行 Vite dev 的 5101，并放行 `X-Filename` 头（插件 zip 原始字节上传用）。
-- 仓库锁定规则：至少存在一个启用的资源源，且本机保存了非空仓库令牌（`credentials` 中 `repo-default` 或任一源读令牌）或该源明确标为公开（`is_public=true`），才显示仓库并允许传输（`unlocked`）。每个私有源单独检查读令牌或默认令牌。公开源只读，保存为公开会清除该源读写令牌。私有源只向同源地址发送读令牌，跨源跳转不携带令牌。未解锁时除设置与配置导入导出/预览外的仓库与传输端点抛 `AppError(CODE_REPO_LOCKED, ..., field="repositories")`，不发起任何外网请求。
+- 仓库锁定规则：至少存在一个启用的可读资源源，才显示仓库并允许传输（`unlocked`）。`appbox`/`native` 源沿用“公开源匿名访问，或本机保存了非空仓库令牌（`credentials` 中 `repo-default` 或任一源读令牌）”的规则；`dingtalk` 源在启用且已绑定钉钉授权、空间与目录时即可读，不需要仓库令牌。公开源只读，保存为公开会清除该源读写令牌。私有源只向同源地址发送读令牌，跨源跳转不携带令牌。未解锁时除设置、钉钉授权管理与配置导入导出/预览外的仓库与传输端点抛 `AppError(CODE_REPO_LOCKED, ..., field="repositories")`，不发起任何外网请求。
 - 持久化分工（插件化后）：`data/apphub.sqlite3` 的 12 张业务表归 `apphub-apps` 自持（表结构见 `plugins/apphub-apps/py/apphub_apps_lib/outbound/sqlite_catalog/store.py`）；文件落在 `AppPaths`（`data/apps` 托管安装、`data/downloads` 下载暂存、`data/uploads` 浏览器上传暂存、`data/published` 发布快照、`data/staging` 解压暂存）；插件的纯偏好落在 `data/plugin-data/<pluginId>/settings.json`；插件期望态落在 `data/plugins-state.json`；本机凭证仍在 `config/credentials.json`（只存引用）。
 - 测试：与模块共置，放 `<模块>/tests/test_*.py`；壳测试在 `src/apphub/host/tests/`，插件测试在 `plugins/<id>/py/<pkg>_lib/**/tests/`；使用 pytest + `tmp_path` + `TestClient`；不得访问真实外网。
 
@@ -41,8 +41,13 @@ InstallView = {id, app_id, version, name, kind, install_path, entry, args, categ
 
 模块（插件化后）：`plugins/apphub-apps/py/apphub_apps_lib/repositories/{model,ports,usecase}.py`；存储：`.../outbound/sqlite_catalog/repository_store.py`；旧 AppBox 协议读取与配置粘贴解析：`.../outbound/repository_client.py`（含 `load_appbox_catalog(url, token, ...)` 与 `parse_config_text`）；路由：`.../http/repositories_routes.py`，绑定到官方槽位 `/api/repositories`。
 
-- 源协议：`protocol in ("appbox", "native")`；`appbox` 读取 `GET <url>/ConfigAppList.yml`（工作区 URL 可直接给），条目映射 `AppItem`（`Uri/Name/Version/InitFile/AppItemTypeCode/Category/Description/Size/IconDept`），包 URL `<url>/<Uri>_<Version>.zip`（应用/应用包）或 `<url>/<InitFile>`（单文件）。旧公开源可以匿名读取，不发送令牌；`appbox` 源没有可信 digest 时标记 `unverified`。
+- 源协议：`protocol in ("appbox", "native", "dingtalk")`；`appbox` 读取 `GET <url>/ConfigAppList.yml`（工作区 URL 可直接给），条目映射 `AppItem`（`Uri/Name/Version/InitFile/AppItemTypeCode/Category/Description/Size/IconDept`），包 URL `<url>/<Uri>_<Version>.zip`（应用/应用包）或 `<url>/<InitFile>`（单文件）。旧公开源可以匿名读取，不发送令牌；`appbox` 源没有可信 digest 时标记 `unverified`。
 - `native` 源：`GET <url>/v1/catalog?page=&page_size=` 返回 `{items:[{app_key, name, version, category, description, entry, digest, size_bytes, filename, download_url}], next_page}`；包地址 `/v1/packages/<digest>`，支持 Range。
+- `dingtalk` 源（钉盘空间仓库）：源记录保存 `auth_id / space_id / space_name / root_folder_id / folder_id / folder_path / scan_depth`，`url` 为合成的 `dingtalk://<space_id>/<folder_id>`。通过本机 `dws` CLI 使用**每个授权独立隔离**的 `DWS_CONFIG_DIR`/`DWS_KEYCHAIN_DIR` 访问钉盘（不改动 `~/.dws` 系统登录态）：
+  - 刷新目录：从 `folder_id`（空则 `root_folder_id`）开始有界 BFS，`scan_depth` 默认 3（范围 1..5，1=仅当前目录）；读取 `.zip` 与 `.yml/.yaml`。
+  - 包识别：默认按 `名称_版本.zip` 的**最后一个下划线**拆分且版本段以数字开头（`DemoApp_1.2.3.zip`→`DemoApp`/`1.2.3`）；与 zip 并列的同名 AppItem `.yml/.yaml` 优先级更高（优先 `<zip 去后缀>.yml`，再回退 `<名称>.yml` 且版本须一致），可提供 `Name/Uri/Version/InitFile/Description/Category/IconDept/Digest/AppHubPlugin` 等字段。下载解压后默认优先探测 `<名称>.exe`（AppItem 的 `InitFile` 优先，可位于包内子目录）；找不到再回退既有入口探测；包根 `apphub.yaml`/`apphub.yml` 仍按部署模块解析服务/插件。
+  - 下载：`resolve_download` 用授权解析当前目录条目的钉盘文件节点（`extra.download_node_id`）换取带时效的 HTTP(S) 地址，支持 Range；传输任务每次开跑/恢复都会重新换取，避免使用过期地址。
+  - 上传：推送到 `dingtalk` 源时生成 `<Uri>_<版本>.zip` 与同名 AppItem `.yml`（`AppItemTypeCode: 3`）上传到目标文件夹；同名 zip 已存在时拒绝覆盖；同名 yml 已存在时读取并合并未知字段后覆盖更新；yml 上传失败会尽力回滚刚上传的 zip。
 - 目录缓存：按源（source_id）缓存到 `source_catalog`/`source_meta`；离线保留上次有效目录并标 `stale`；同一源并发刷新合并为一次在途请求；源响应带 ETag/Last-Modified 时用条件 GET（304 跳过解析）；无校验头时比较内容 sha256，未变跳过解析。刷新失败不覆盖旧目录。
 - 配置文本：JSON（UTF-8），可带 `{"format": "apphub-config-v1", "sources": [...], "default_token"?: "..."}`；粘贴导入时先解析校验，不存在/非法保留原状。默认导出不含密钥（`include_secrets=false`）；带密钥导出需显式 `include_secrets=true`。导入前自动保存旧配置到 `credentials` 的 `config-backup`（供 restore）。
 
@@ -50,9 +55,9 @@ InstallView = {id, app_id, version, name, kind, install_path, entry, args, categ
 | 方法与路径 | 请求 | 返回 / 说明 |
 | --- | --- | --- |
 | `GET /api/repositories/settings` | | `{unlocked, sources: [...], resource_server: {enabled, bind_host, bind_port, allow_upload}, has_token}`（令牌只回 `mask`） |
-| `PUT /api/repositories/settings` | `{sources: [{id?, name, url, protocol?, token?, write_token?, enabled?, is_public?}], token?}` | `settings`；`token` 写 `credentials["repo-default"]`；源令牌写 `credentials["source-<id>"]`。 |
-| `GET /api/repositories` | query: `q, category, source_id, page=1, page_size=100, grouped=0, refresh=0` | `{unlocked, sources: [{id,name,protocol,enabled,is_public,last_ok_at,last_error,stale,entry_count}], items: [CatalogItem], categories: string[], total}`。`CatalogItem` 含 `has_icon, published_at, updated_at, catalog_updated_at, app_id?, source_id, source_name, app_key, version, name, category, description, init_file, item_type, size_text, digest, installed, install_id, transfer_id, manual`。`categories` 为全部可读源的去重分类，不受分页影响。`grouped=1` 时先筛选再按 `app_key` 分页，`total` 计应用数，`version_total` 计匹配的资源条数，`items` 包含本页应用的所有匹配版本。默认保持逐条分页。 |
-| `POST /api/repositories/refresh` | `{source_id?}` | `{refreshed: [{source_id, ok, count, error}]}` |
+| `PUT /api/repositories/settings` | `{sources: [{id?, name, url?, protocol?, token?, write_token?, enabled?, is_public?, auth_id?, space_id?, space_name?, root_folder_id?, folder_id?, folder_path?, scan_depth?}], token?}` | `settings`；`token` 写 `credentials["repo-default"]`；源令牌写 `credentials["source-<id>"]`。`dingtalk` 源不要求 `url`/令牌，但 `auth_id` 与空间/目录必填；修改 `auth_id/space_id/root_folder_id/folder_id/scan_depth` 会清空该源旧目录缓存。 |
+| `GET /api/repositories` | query: `q, category, source_id, page=1, page_size=100, grouped=0, refresh=0` | `{unlocked, sources: [{id,name,protocol,enabled,is_public,last_ok_at,last_error,stale,entry_count}], items: [CatalogItem], categories: string[], total}`。`CatalogItem` 含 `has_icon, published_at, updated_at, catalog_updated_at, app_id?, source_id, source_name, app_key, version, name, category, description, init_file, item_type, size_text, digest, installed, install_id, transfer_id, manual`；钉盘条目另带 `protocol, rel_path, space_name, folder_path, zip_name, full_path, yml_name, source_kind`（`folder_path` 为相对空间根的完整目录，`full_path` 含空间/目录/包文件名，`yml_name` 与 `source_kind` 标明同目录 AppItem 描述文件）。`categories` 为全部可读源的去重分类，不受分页影响。`grouped=1` 时先筛选再按 `app_key` 分页，`total` 计应用数，`version_total` 计匹配的资源条数，`items` 包含本页应用的所有匹配版本。默认保持逐条分页。 |
+| `POST /api/repositories/refresh` | `{source_id?}` | `{refreshed: [{source_id, ok, count, error, warnings?}]}`（钉盘源可能带 `warnings`，如无权限子目录跳过、同名 yml 解析失败等） |
 | `GET /api/repositories/icon` | `source_id, app_key, version` | 只读已授权源中指定版本的内嵌位图。按文件签名返回图片类型，缺失或不支持返回 404。 |
 | `POST /api/repositories/items` | `{source_id, app_key, version, download_url, name?, category?, description?, init_file?, digest?, size_text?}` | 登记或更新本机手动条目。仅接受与仓库同协议、主机、端口的 HTTP(S) `.zip` 直链。远端同标识同版本优先。刷新保留其余手动条目，删除或换址会清理该源本机目录。 |
 | `POST /api/repositories/items/remove` | `{source_id, app_key, version}` | 返回 `{source_id, app_key, version, removed: true}`。只移除手动条目，不修改远端或已安装文件。 |
@@ -60,6 +65,15 @@ InstallView = {id, app_id, version, name, kind, install_path, entry, args, categ
 | `POST /api/repositories/config/preview` | `{text}` | `{added, updated, removed, token_changes, warnings}` |
 | `POST /api/repositories/config/import` | `{text, confirm: true}` | `settings`（整体替换源配置并暂停失效源的任务）；`confirm!=true` 返回预览。 |
 | `POST /api/repositories/config/restore` | | `settings`（恢复上次导入前配置） |
+| `GET /api/repositories/dingtalk/accounts` | | `{settings: {dws_path, dws_available, dws_resolved_path, dws_error}, accounts: [{id, display_name, corp_id, corp_name, user_id, user_name, status, last_error, last_checked_at, source_count, created_at, updated_at}]}` |
+| `PUT /api/repositories/dingtalk/settings` | `{dws_path?}` | 更新 `data/dingtalk/settings.json` 的 dws 路径并返回与上一行相同的结构；显式路径不可用时返回 `CODE_CONFIG_INVALID`（不会静默回退到其它 dws）。 |
+| `POST /api/repositories/dingtalk/accounts/login` | `{account_id?}` | 启动隔离的 `dws auth login --recommend --no-browser` 会话，返回 `{session_id, status: "starting"\|"pending", auth_url, error, account_id}`；传 `account_id` 表示重新授权已有账号。 |
+| `GET /api/repositories/dingtalk/accounts/login/{session_id}` | | 轮询登录会话：`status` 为 `starting/pending/success/failed/canceled`；成功时附 `account` 视图。 |
+| `POST /api/repositories/dingtalk/accounts/login/{session_id}/cancel` | | 终止隔离登录进程、清理临时授权目录并返回会话视图。 |
+| `GET /api/repositories/dingtalk/accounts/{account_id}/spaces` | | `{account_id, spaces: [{space_id, space_name, space_type, root_folder_id, readable, error, source_count?, root_source_id?}], warnings}`；逐空间探测根目录可读性，无权限空间标 `readable=false`。 |
+| `GET /api/repositories/dingtalk/accounts/{account_id}/folders` | query: `folder_id` | `{account_id, folder_id, folders: [{folder_id, name}], truncated}`；只返回直接子文件夹，用于选择子目录作为仓库源。 |
+| `POST /api/repositories/dingtalk/accounts/{account_id}/spaces/add` | `{items: [{space_id, folder_id?, folder_path?, folder_name?, name?, scan_depth?}]}` | 校验空间可读与目录归属后加入仓库源；返回 `{added: [source], duplicates: [source_id], settings}`。 |
+| `DELETE /api/repositories/dingtalk/accounts/{account_id}` | | 仅删除该账号在 `data/dingtalk/accounts/<id>` 的隔离授权目录；仍被仓库源引用时返回 `6010` 并列出引用源，不触碰系统 `~/.dws`。 |
 
 `published_at` 和 `updated_at` 来自资源源，缺失时为空。`catalog_updated_at` 是本机目录条目写入时间，源的 `last_ok_at` 是最近同步成功时间。应用和安装时间均为 Unix 秒。安装级 `has_bundle` 表示该版本根清单能解析出服务，应用级对应当前版本。MCP 的 `list_apps` 和 `list_catalog` 同步返回这些诊断字段。
 
@@ -99,7 +113,7 @@ InstallView = {id, app_id, version, name, kind, install_path, entry, args, categ
 | `DELETE /api/publishing/items/{id}` | | 下架（`visible=0, deleted_at`）；在下载中的读者结束后才可清理快照文件。 |
 | `POST /api/publishing/shares` | `{label?, permission: "read"\|"write", scopes?: [app_key], expires_in_s?, public_url?}` | `{share: ShareView, config_text, token}`（明文 token 只在此次返回；`config_text` 是可直接贴给对端的 JSON，含 `url/token/permission`，格式同时是 `apphub-config-v1` 仓库配置，可直接在另一台 Hub 设置页粘贴导入为 native 源）。 |
 | `DELETE /api/publishing/shares/{id}` | | 撤销（`revoked_at`），后续请求 401/403。 |
-| `POST /api/publishing/push` | `{install_id, source_id}` | 打包安装并推送到目标源：`native` 用 `POST <url>/v1/uploads`（Bearer write token + `X-App-Meta`）；`appbox` 只允许当源非公开、配置了写令牌，调用旧协议 `/uploadfile`（token 只放请求头/表单，不放 URL 查询串；若服务端不支持则返回 `CODE_PUBLISH_FAILED` 并说明原因）。返回 `{pushes...}`/`{digest, source_id}`。 |
+| `POST /api/publishing/push` | `{install_id, source_id}` | 打包安装并推送到目标源：`native` 用 `POST <url>/v1/uploads`（Bearer write token + `X-App-Meta`）；`appbox` 只允许当源非公开、配置了写令牌，调用旧协议 `/uploadfile`（token 只放请求头/表单，不放 URL 查询串；若服务端不支持则返回 `CODE_PUBLISH_FAILED` 并说明原因）；`dingtalk` 通过授权上传 `<Uri>_<版本>.zip` 并生成/更新同名 AppItem `.yml`（同名 zip 冲突拒绝，yml 失败回滚 zip）。返回 `{digest, source_id, app_key, version, protocol, remote}`。 |
 
 `PublishedView = {id, install_id, name, version, category, description, entry, digest, size_bytes, filename, visible, created_at, deleted_at}`；
 `ShareView = {id, label, permission, scopes, token_prefix, created_at, expires_at, revoked_at}`。
@@ -218,7 +232,7 @@ services:
 | `6034` | `CODE_PLUGIN_IN_USE` | 被已启用插件依赖或存在活跃租约 |
 | `6035` | `CODE_PLUGIN_CONFIG_CONFLICT` | 设置/状态文件保存时外部修改指纹不符 |
 
-## 11. 85 条业务路由归属与槽位分发
+## 11. 94 条业务路由归属与槽位分发
 
 | 归属 | 槽前缀 / 路由 | 条数 |
 | --- | --- | ---: |
@@ -226,14 +240,14 @@ services:
 | `apphub-services` | `/api/services`（10）、`/api/ports`（2）、`/api/groups`（1）、`/api/tick`（1）、`/api/config`（1）、`/api/admin/services`（10）、`/api/legends`（1） | 26 |
 | `apphub-resource` | `/api/resource`（3） | 3 |
 | `apphub-notes` | `/api/notes`（8） | 8 |
-| `apphub-apps` | `/api/apps`（16）、`/api/repositories`（11）、`/api/transfers`（7）、`/api/publishing`（7） | 41 |
-| **合计** | 壳 7 + 插件 78 | **85** |
+| `apphub-apps` | `/api/apps`（16）、`/api/repositories`（20，含钉盘授权 9 条）、`/api/transfers`（7）、`/api/publishing`（7） | 50 |
+| **合计** | 壳 7 + 插件 87 | **94** |
 
 槽位分发机制：启动时一次性挂载 `SlotPrefixRoute`，运行期只改内存 `RouteSlotRegistry`；精确等于前缀也返回 FULL，绝不 307；未匹配回 HTTP 200 `6010`/`6001`；插件未启用回 `6025`、`incompatible` 回 `6028`。第三方插件固定用 `/api/ext/<pluginId>`。完整机制与官方槽表见 [《插件契约》](插件契约.md) §6。
 
 ## 12. 测试与归属
 
 - 全量后端测试：`..\..\.venv\Scripts\python.exe -m pytest -p no:warnings`，`testpaths = ["src", "plugins"]`；壳与契约测试在 `src/apphub/host/tests/`，各插件测试在 `plugins/<id>/py/<pkg>_lib/**/tests/`。
-- 契约锁定：`src/apphub/host/tests/test_route_snapshot.py` 锁定 85 条路由归属与无 307；`test_architecture.py` 锁定 5 条架构门禁；`test_plugin_seams.py` 锁定 provider/路由替换与卸载清理。
+- 契约锁定：`src/apphub/host/tests/test_route_snapshot.py` 锁定 94 条路由归属与无 307；`test_architecture.py` 锁定 5 条架构门禁；`test_plugin_seams.py` 锁定 provider/路由替换与卸载清理。
 - 前端测试：`cd web; npx vitest run`，收集 `web/tests/**/*.spec.ts` 与 `../plugins/*/web-tests/**/*.spec.ts`；插件类型检查由 `tools/typecheck_plugins.py` 逐个执行。
 - 浏览器验收：`node tools/ui_e2e_check.mjs`（需先 `node tools/build_plugins.mjs` 与 `cd web; npm run build`），验证 full/bare 两种模式的真实交互与零错误。
