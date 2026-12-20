@@ -1,4 +1,5 @@
 import { request } from '@apphub/sdk'
+import { callApi, type ApiRequester } from './request'
 
 /**
  * 仓库与配置（§2）端点。
@@ -27,6 +28,14 @@ export interface RepositorySource {
   write_token_hint?: string
   has_token?: boolean
   has_write_token?: boolean
+  /** 钉盘源：绑定的钉钉授权与空间/目录。 */
+  auth_id?: string
+  space_id?: string
+  space_name?: string
+  root_folder_id?: string
+  folder_id?: string
+  folder_path?: string
+  scan_depth?: number
   /** 设置接口顺带回的源连接状态（用于保存/刷新后展示）。 */
   last_ok_at?: number | null
   last_error?: string
@@ -59,6 +68,13 @@ export interface RepositorySettingsUpdate {
     write_token?: string
     enabled?: boolean
     is_public?: boolean
+    auth_id?: string
+    space_id?: string
+    space_name?: string
+    root_folder_id?: string
+    folder_id?: string
+    folder_path?: string
+    scan_depth?: number
   }>
   token?: string
 }
@@ -74,6 +90,12 @@ export interface RepositorySourceStatus {
   last_error: string
   stale: boolean
   entry_count: number
+  auth_id?: string
+  space_id?: string
+  space_name?: string
+  folder_id?: string
+  folder_path?: string
+  scan_depth?: number
 }
 
 export interface CatalogItem {
@@ -100,6 +122,17 @@ export interface CatalogItem {
   manual?: boolean
   /** P7：AppBox 目录标记了 `AppHubPlugin: true` 时提前显示「含插件」徽标（非识别前提）。 */
   plugin_hint?: boolean
+  /** 钉盘源内的相对路径（目录/文件名）；HTTP 源为空。 */
+  rel_path?: string
+  /** 来源协议：appbox / native / dingtalk。 */
+  protocol?: string
+  /** 钉盘条目的完整定位信息（非钉盘源为空串）。 */
+  space_name?: string
+  folder_path?: string
+  zip_name?: string
+  full_path?: string
+  yml_name?: string
+  source_kind?: 'filename' | 'appitem' | string
 }
 
 export interface CatalogResult {
@@ -122,7 +155,13 @@ export interface CatalogQuery {
 }
 
 export interface RefreshResult {
-  refreshed: Array<{ source_id: string; ok: boolean; count: number; error: string }>
+  refreshed: Array<{
+    source_id: string
+    ok: boolean
+    count: number
+    error: string
+    warnings?: string[]
+  }>
 }
 
 export interface ConfigPreview {
@@ -133,11 +172,24 @@ export interface ConfigPreview {
   warnings: Array<string | Record<string, unknown>>
 }
 
+/**
+ * 仓库刷新要覆盖钉盘递归扫描：dws 逐目录列文件较慢（示例空间 3 层扫描约 14 秒），
+ * 不能沿用 8 秒的普通请求默认超时，否则前端会先报超时，而后端其实仍在正常返回。
+ */
+export const REPOSITORY_REFRESH_TIMEOUT_MS = 180_000
+
 export const getRepositorySettings = () =>
   request<RepositorySettings>('/api/repositories/settings')
 
-export const updateRepositorySettings = (body: RepositorySettingsUpdate) =>
-  request<RepositorySettings>('/api/repositories/settings', { method: 'PUT', body })
+export const updateRepositorySettings = (
+  body: RepositorySettingsUpdate,
+  requester: ApiRequester = request,
+) =>
+  callApi<RepositorySettings>(
+    requester,
+    '/api/repositories/settings',
+    { method: 'PUT', body },
+  )
 
 export function listRepositories(query: CatalogQuery = {}): Promise<CatalogResult> {
   const params = new URLSearchParams()
@@ -185,6 +237,7 @@ export const refreshRepositories = (sourceId?: string) =>
   request<RefreshResult>('/api/repositories/refresh', {
     method: 'POST',
     body: sourceId ? { source_id: sourceId } : {},
+    timeoutMs: REPOSITORY_REFRESH_TIMEOUT_MS,
   })
 
 export const exportRepoConfig = (includeSecrets = false) =>
@@ -196,14 +249,25 @@ export const exportRepoConfig = (includeSecrets = false) =>
 export const previewRepoConfig = (text: string) =>
   request<ConfigPreview>('/api/repositories/config/preview', { method: 'POST', body: { text } })
 
-export const importRepoConfig = (text: string) =>
-  request<RepositorySettings>('/api/repositories/config/import', {
-    method: 'POST',
-    body: { text, confirm: true },
-  })
+export const importRepoConfig = (
+  text: string,
+  requester: ApiRequester = request,
+) =>
+  callApi<RepositorySettings>(
+    requester,
+    '/api/repositories/config/import',
+    {
+      method: 'POST',
+      body: { text, confirm: true },
+    },
+  )
 
-export const restoreRepoConfig = () =>
-  request<RepositorySettings>('/api/repositories/config/restore', { method: 'POST' })
+export const restoreRepoConfig = (requester: ApiRequester = request) =>
+  callApi<RepositorySettings>(
+    requester,
+    '/api/repositories/config/restore',
+    { method: 'POST' },
+  )
 
 /** 读令牌掩码：兼容后端可能给的几种字段名，缺了就当没有。 */
 export function readTokenMask(source: RepositorySource): string {

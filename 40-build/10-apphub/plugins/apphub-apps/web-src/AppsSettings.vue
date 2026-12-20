@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Card,
@@ -13,6 +13,7 @@ import {
   type PluginCtx,
 } from '@apphub/sdk'
 import type { ConfigPreview, RepositorySettings } from './api/repositories'
+import type { ApiRequester } from './api/request'
 import {
   exportRepoConfig,
   getRepositorySettings,
@@ -35,6 +36,25 @@ import {
   updatePublishingSettings,
 } from './api/publishing'
 import { listApps, type AppView } from './api/apps'
+import type {
+  DingTalkAccount,
+  DingTalkAddSourceItem,
+  DingTalkFolder,
+  DingTalkLoginSession,
+  DingTalkSettings,
+  DingTalkSpace,
+} from './api/dingtalk'
+import {
+  addDingTalkSources,
+  cancelDingTalkLogin,
+  deleteDingTalkAccount,
+  getDingTalkAccounts,
+  getDingTalkFolders,
+  getDingTalkLogin,
+  getDingTalkSpaces,
+  startDingTalkLogin,
+  updateDingTalkSettings,
+} from './api/dingtalk'
 
 /**
  * 「应用和仓库」设置 Tab（§6.2 中 P6 的全部设置行）。
@@ -58,6 +78,17 @@ const MAX_PORT = 65535
 /** 有插件上下文时用 ctx.events.emit；无 provider 的单测里落到 SDK 的内存事件总线。 */
 const pluginCtx = inject(PLUGIN_CTX_KEY, null) as PluginCtx | null
 
+/**
+ * 真实壳里优先走 `ctx.api.request`：非 GET 成功后会通知壳重拉 `/api/plugins`，
+ * 让 `repo.unlocked` 变化后顶部「仓库」导航无需手动刷新页面即可出现/隐藏。
+ * 单测的 ctx 只注入 events 时返回 undefined，继续沿用 SDK 的裸 `request`。
+ */
+const maybeCtx = pluginCtx as Partial<PluginCtx> | null
+const ctxRequest: ApiRequester | undefined =
+  typeof maybeCtx?.api?.request === 'function'
+    ? (maybeCtx!.api!.request as ApiRequester)
+    : undefined
+
 function emitSettingsChanged(): void {
   if (pluginCtx) pluginCtx.events.emit('apps:settings-changed')
   else emitPluginEvent('apps:settings-changed')
@@ -65,11 +96,12 @@ function emitSettingsChanged(): void {
 
 /* ------------------------------------------------------------ 二级子 Tab */
 
-type SubTab = 'sources' | 'service' | 'publishing' | 'backup' | 'packages'
+type SubTab = 'sources' | 'dingtalk' | 'service' | 'publishing' | 'backup' | 'packages'
 
 const activeTab = ref<SubTab>('sources')
 const subTabs: Array<{ id: SubTab; label: string; icon: string }> = [
   { id: 'sources', label: '资源源', icon: 'download' },
+  { id: 'dingtalk', label: '钉钉授权', icon: 'users' },
   { id: 'service', label: '资源服务', icon: 'upload' },
   { id: 'publishing', label: '发布与分享', icon: 'list' },
   { id: 'backup', label: '配置备份', icon: 'layers' },
@@ -78,6 +110,9 @@ const subTabs: Array<{ id: SubTab; label: string; icon: string }> = [
 
 function selectTab(tab: SubTab): void {
   activeTab.value = tab
+  if (tab === 'dingtalk' && !dtLoaded.value && !dtLoading.value) {
+    void loadDingTalk()
+  }
   if (tab === 'publishing' && !publishingApps.value.length && !appsLoading.value) {
     void loadAppsForPublishing()
   }
@@ -96,6 +131,13 @@ interface RepoSourceForm {
   write_token: string
   token_mask: string
   write_token_mask: string
+  auth_id?: string
+  space_id?: string
+  space_name?: string
+  root_folder_id?: string
+  folder_id?: string
+  folder_path?: string
+  scan_depth?: number
   last_error?: string
   entry_count?: number
   last_ok_at?: number | null
@@ -132,11 +174,21 @@ function applyRepoSettings(next: RepositorySettings): void {
     write_token: '',
     token_mask: readTokenMask(source),
     write_token_mask: writeTokenMask(source),
+    auth_id: source.auth_id || '',
+    space_id: source.space_id || '',
+    space_name: source.space_name || '',
+    root_folder_id: source.root_folder_id || '',
+    folder_id: source.folder_id || '',
+    folder_path: source.folder_path || '',
+    scan_depth: source.scan_depth ?? 3,
     last_error: source.last_error || '',
     entry_count: source.entry_count ?? undefined,
     last_ok_at: source.last_ok_at ?? null,
     stale: source.stale,
   }))
+  if (repoSources.value.some((row) => row.protocol === 'dingtalk') && !dtLoaded.value && !dtLoading.value) {
+    void loadDingTalk(true)
+  }
 }
 
 async function loadRepo(): Promise<void> {
@@ -189,6 +241,7 @@ function addRepoSource(): void {
       write_token: '',
       token_mask: '',
       write_token_mask: '',
+      scan_depth: 3,
       last_error: '',
       entry_count: undefined,
       last_ok_at: null,
@@ -284,6 +337,9 @@ async function onRefreshRepoCatalog(): Promise<void> {
     const failures = failed.map(
       (item) => `${nameById.get(item.source_id) || item.source_id}：${item.error || '连接失败'}`,
     )
+    const warnings = list.flatMap((item) =>
+      Array.isArray(item.warnings) ? item.warnings.map((text) => String(text)) : [],
+    )
     for (const item of list) {
       const row = repoSources.value.find((candidate) => candidate.id === item.source_id)
       if (!row) continue
@@ -291,9 +347,13 @@ async function onRefreshRepoCatalog(): Promise<void> {
       row.entry_count = Number(item.count) || 0
       if (item.ok) row.last_ok_at = Date.now() / 1000
     }
-    const summary = failures.length
+    let summary = failures.length
       ? `目录刷新：成功 ${succeeded.length} 个源（共 ${totalCount} 条），失败 ${failed.length} 个源（${failures.join('；')}）`
       : `目录刷新：成功 ${succeeded.length} 个源，共 ${totalCount} 条`
+    if (warnings.length) {
+      const preview = warnings.slice(0, 2).join('；')
+      summary += `；提示：${preview}${warnings.length > 2 ? ` 等 ${warnings.length} 条` : ''}`
+    }
     repoRefreshFeedback.value = summary
     if (failures.length) ElMessage.warning(summary)
     else ElMessage.success(summary)
@@ -310,7 +370,7 @@ async function onSaveRepo(): Promise<void> {
   if (repoSaving.value) return
   const rows = repoSources.value
   for (let index = 0; index < rows.length; index += 1) {
-    if (!rows[index].url.trim()) {
+    if (rows[index].protocol !== 'dingtalk' && !rows[index].url.trim()) {
       ElMessage.warning(`第 ${index + 1} 个资源源缺少 URL`)
       return
     }
@@ -321,6 +381,7 @@ async function onSaveRepo(): Promise<void> {
     const row = rows[index]
     if (
       row.enabled &&
+      row.protocol !== 'dingtalk' &&
       !row.is_public &&
       !row.token &&
       !row.token_mask &&
@@ -335,6 +396,7 @@ async function onSaveRepo(): Promise<void> {
   try {
     const payload = rows.map((row, index) => {
       const isPublic = Boolean(row.is_public)
+      const isDingtalk = row.protocol === 'dingtalk'
       const item: {
         id?: string
         name: string
@@ -344,25 +406,45 @@ async function onSaveRepo(): Promise<void> {
         write_token?: string
         enabled: boolean
         is_public?: boolean
+        auth_id?: string
+        space_id?: string
+        space_name?: string
+        root_folder_id?: string
+        folder_id?: string
+        folder_path?: string
+        scan_depth?: number
       } = {
-        name: row.name.trim() || defaultRepoSourceName(row, index),
-        url: row.url.trim(),
+        name: row.name.trim() || (isDingtalk ? (row.space_name || '钉钉空间') : defaultRepoSourceName(row, index)),
+        url: isDingtalk
+          ? (row.url || `dingtalk://${row.space_id || row.root_folder_id || ''}/${row.folder_id || ''}`)
+          : row.url.trim(),
         protocol: row.protocol,
         enabled: row.enabled,
-        is_public: isPublic,
+        is_public: isDingtalk ? false : isPublic,
       }
       if (row.id) item.id = row.id
-      // 公开源按匿名访问：令牌输入禁用，也不把用户可能残留的令牌提交上去。
-      if (!isPublic) {
+      if (isDingtalk) {
+        item.auth_id = row.auth_id || ''
+        item.space_id = row.space_id || ''
+        item.space_name = row.space_name || ''
+        item.root_folder_id = row.root_folder_id || ''
+        item.folder_id = row.folder_id || ''
+        item.folder_path = row.folder_path || ''
+        item.scan_depth = Number(row.scan_depth) || 3
+      } else if (!isPublic) {
+        // 公开源按匿名访问：令牌输入禁用，也不把用户可能残留的令牌提交上去。
         if (row.token) item.token = row.token
         if (row.write_token) item.write_token = row.write_token
       }
       return item
     })
-    const next = await updateRepositorySettings({
+    const settingsBody = {
       sources: payload,
       ...(repoToken.value ? { token: repoToken.value } : {}),
-    })
+    }
+    const next = ctxRequest
+      ? await updateRepositorySettings(settingsBody, ctxRequest)
+      : await updateRepositorySettings(settingsBody)
     applyRepoSettings(next)
     await refreshUnlocked()
     emitSettingsChanged()
@@ -382,6 +464,526 @@ async function onSaveRepo(): Promise<void> {
   if (refreshAfterSave) {
     // 保存已完成，刷新目录另起一段：避免远端源慢时「保存中…」一直卡着。
     await onRefreshRepoCatalog()
+  }
+}
+
+/* ------------------------------------------------------------ 钉钉授权（钉盘仓库源） */
+
+const dtLoaded = ref(false)
+const dtLoading = ref(false)
+const dtError = ref('')
+const dtSettings = ref<DingTalkSettings | null>(null)
+const dtAccounts = ref<DingTalkAccount[]>([])
+const dtDwsPath = ref('')
+const dtSavingPath = ref(false)
+const dtDeletingId = ref('')
+const dtFeedback = ref('')
+
+const dtLoginOpen = ref(false)
+const dtLoginBusy = ref(false)
+const dtLoginError = ref('')
+const dtLoginSession = ref<DingTalkLoginSession | null>(null)
+const dtLoginTarget = ref<DingTalkAccount | null>(null)
+const dtCopyHint = ref('')
+let dtLoginTimer: ReturnType<typeof setTimeout> | undefined
+let dtCopyTimer: ReturnType<typeof setTimeout> | undefined
+
+const dtSpaceOpen = ref(false)
+const dtSpaceAccount = ref<DingTalkAccount | null>(null)
+const dtSpacesLoading = ref(false)
+const dtSpacesError = ref('')
+const dtSpaces = ref<DingTalkSpace[]>([])
+const dtSelectedSpaceIds = ref<Set<string>>(new Set())
+const dtSelectedFolders = ref<Record<string, { folder_id: string; folder_path: string; name: string }>>({})
+const dtScanDepth = ref(3)
+const dtAddingSpaces = ref(false)
+
+const dtBrowserSpaceId = ref('')
+const dtBrowserStack = ref<Array<{ folder_id: string; name: string }>>([])
+const dtBrowserFolders = ref<DingTalkFolder[]>([])
+const dtBrowserLoading = ref(false)
+const dtBrowserError = ref('')
+const dtBrowserTruncated = ref(false)
+let dtSpaceSeq = 0
+let dtBrowserSeq = 0
+
+function stopLoginPolling(): void {
+  if (dtLoginTimer !== undefined) {
+    clearTimeout(dtLoginTimer)
+    dtLoginTimer = undefined
+  }
+}
+
+async function loadDingTalk(quiet = false): Promise<void> {
+  if (dtLoading.value) return
+  dtLoading.value = true
+  try {
+    const res = await getDingTalkAccounts()
+    dtSettings.value = res?.settings ?? null
+    dtAccounts.value = Array.isArray(res?.accounts) ? res.accounts : []
+    dtDwsPath.value = res?.settings?.dws_path ?? ''
+    dtError.value = ''
+    dtLoaded.value = true
+  } catch (error) {
+    dtError.value = describeError(error)
+    if (!quiet) ElMessage.error(dtError.value)
+  } finally {
+    dtLoading.value = false
+  }
+}
+
+function dingTalkAccountName(authId?: string): string {
+  if (!authId) return '未绑定授权'
+  const found = dtAccounts.value.find((item) => item.id === authId)
+  return found ? found.display_name || found.corp_name || found.id : authId
+}
+
+function dingTalkStatusTone(account: DingTalkAccount): 'normal' | 'warn' | 'fault' {
+  if (account.status === 'active') return 'normal'
+  if (account.status === 'expired') return 'warn'
+  return 'fault'
+}
+
+function dingTalkStatusText(account: DingTalkAccount): string {
+  if (account.status === 'active') return '已授权'
+  if (account.status === 'expired') return '需重新授权'
+  return '授权异常'
+}
+
+async function onSaveDwsPath(): Promise<void> {
+  if (dtSavingPath.value) return
+  dtSavingPath.value = true
+  try {
+    const settingsBody = { dws_path: dtDwsPath.value.trim() }
+    const res = ctxRequest
+      ? await updateDingTalkSettings(settingsBody, ctxRequest)
+      : await updateDingTalkSettings(settingsBody)
+    dtSettings.value = res?.settings ?? null
+    dtAccounts.value = Array.isArray(res?.accounts) ? res.accounts : dtAccounts.value
+    dtDwsPath.value = res?.settings?.dws_path ?? ''
+    dtLoaded.value = true
+    dtError.value = ''
+    ElMessage.success(res?.settings?.dws_available ? '已保存 dws 路径' : '已保存；仍未检测到可用的 dws')
+  } catch (error) {
+    ElMessage.error(describeError(error))
+  } finally {
+    dtSavingPath.value = false
+  }
+}
+
+function openLoginModal(account: DingTalkAccount | null = null): void {
+  dtLoginTarget.value = account
+  dtLoginSession.value = null
+  dtLoginError.value = ''
+  dtCopyHint.value = ''
+  dtLoginOpen.value = true
+  void beginLogin()
+}
+
+async function beginLogin(): Promise<void> {
+  if (dtLoginBusy.value) return
+  if (dtSettings.value && !dtSettings.value.dws_available) {
+    dtLoginError.value = dtSettings.value.dws_error || '未检测到 dws，请先安装或填写 dws 路径'
+    return
+  }
+  dtLoginBusy.value = true
+  dtLoginError.value = ''
+  try {
+    const session = await startDingTalkLogin(dtLoginTarget.value?.id)
+    if (!dtLoginOpen.value) {
+      // 启动请求还没返回时用户已关闭弹窗：立即撤销后台登录会话，避免留下等待中的进程。
+      if (session?.session_id) {
+        try {
+          await cancelDingTalkLogin(session.session_id)
+        } catch {
+          // 会话可能已结束，忽略。
+        }
+      }
+      return
+    }
+    dtLoginSession.value = session
+    if (session?.status === 'success') {
+      await onLoginSuccess(session)
+    } else if (session?.status === 'failed') {
+      dtLoginError.value = session.error || '钉钉授权失败'
+    } else {
+      scheduleLoginPoll()
+    }
+  } catch (error) {
+    dtLoginError.value = describeError(error)
+  } finally {
+    dtLoginBusy.value = false
+  }
+}
+
+function scheduleLoginPoll(): void {
+  stopLoginPolling()
+  dtLoginTimer = setTimeout(() => {
+    void pollLoginOnce()
+  }, 1000)
+}
+
+async function pollLoginOnce(): Promise<void> {
+  const current = dtLoginSession.value
+  if (!current || !dtLoginOpen.value) return
+  if (current.status !== 'starting' && current.status !== 'pending') return
+  const sessionId = current.session_id
+  stopLoginPolling()
+  try {
+    const next = await getDingTalkLogin(sessionId)
+    // 迟到的响应不能把已关闭/已取消/已切换的会话重新写回界面。
+    if (
+      !dtLoginOpen.value ||
+      dtLoginSession.value?.session_id !== sessionId ||
+      dtLoginSession.value?.status === 'canceled'
+    ) {
+      return
+    }
+    dtLoginSession.value = next
+    if (next.status === 'success') {
+      await onLoginSuccess(next)
+      return
+    }
+    if (next.status === 'failed') {
+      dtLoginError.value = next.error || '钉钉授权失败'
+      return
+    }
+    if (next.status === 'canceled') {
+      dtLoginError.value = '已取消授权'
+      return
+    }
+    scheduleLoginPoll()
+  } catch (error) {
+    dtLoginError.value = describeError(error)
+  }
+}
+
+async function onLoginSuccess(session: DingTalkLoginSession): Promise<void> {
+  stopLoginPolling()
+  dtLoginError.value = ''
+  const name = session.account?.display_name || session.account?.user_name || '钉钉账号'
+  ElMessage.success(`钉钉授权成功：${name}`)
+  await loadDingTalk(true)
+  await loadRepo()
+  emitSettingsChanged()
+}
+
+async function copyAuthUrl(): Promise<void> {
+  const url = dtLoginSession.value?.auth_url
+  if (!url) return
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(url)
+    dtCopyHint.value = '授权链接已复制'
+  } catch {
+    dtCopyHint.value = '复制失败，请手动选中链接复制'
+  }
+  if (dtCopyTimer !== undefined) clearTimeout(dtCopyTimer)
+  dtCopyTimer = setTimeout(() => {
+    dtCopyHint.value = ''
+  }, 2500)
+}
+
+async function cancelLogin(): Promise<void> {
+  stopLoginPolling()
+  const session = dtLoginSession.value
+  dtLoginOpen.value = false
+  dtLoginSession.value = null
+  dtLoginError.value = ''
+  if (session && (session.status === 'starting' || session.status === 'pending')) {
+    try {
+      await cancelDingTalkLogin(session.session_id)
+    } catch {
+      // 会话可能刚好完成或已结束；关闭弹窗不受影响。
+    }
+  }
+}
+
+function closeLoginModal(): void {
+  void cancelLogin()
+}
+
+async function onDeleteAccount(account: DingTalkAccount): Promise<void> {
+  if (dtDeletingId.value) return
+  try {
+    await ElMessageBox.confirm(
+      `删除钉钉授权「${account.display_name || account.user_name}」？只清除 apphub 保存的隔离授权，不影响系统钉钉登录；仍被仓库源引用时需先移除相关仓库源。`,
+      '删除钉钉授权',
+      { type: 'warning', confirmButtonText: '删除授权', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  dtDeletingId.value = account.id
+  try {
+    if (ctxRequest) await deleteDingTalkAccount(account.id, ctxRequest)
+    else await deleteDingTalkAccount(account.id)
+    ElMessage.success('已删除钉钉授权')
+    dtFeedback.value = ''
+    await loadDingTalk(true)
+    await loadRepo()
+  } catch (error) {
+    ElMessage.error(describeError(error))
+  } finally {
+    dtDeletingId.value = ''
+  }
+}
+
+function resetSpacePicker(): void {
+  dtSpaceSeq += 1
+  dtBrowserSeq += 1
+  dtSpaces.value = []
+  dtSelectedSpaceIds.value = new Set()
+  dtSelectedFolders.value = {}
+  dtSpacesError.value = ''
+  dtBrowserSpaceId.value = ''
+  dtBrowserStack.value = []
+  dtBrowserFolders.value = []
+  dtBrowserError.value = ''
+  dtBrowserTruncated.value = false
+}
+
+async function loadDingTalkSpaces(): Promise<void> {
+  const account = dtSpaceAccount.value
+  if (!account) return
+  resetSpacePicker()
+  const seq = ++dtSpaceSeq
+  const accountId = account.id
+  dtSpacesLoading.value = true
+  dtSpacesError.value = ''
+  try {
+    const res = await getDingTalkSpaces(account.id)
+    if (seq !== dtSpaceSeq || !dtSpaceOpen.value || dtSpaceAccount.value?.id !== accountId) return
+    dtSpaces.value = Array.isArray(res?.spaces) ? res.spaces : []
+  } catch (error) {
+    if (seq !== dtSpaceSeq || !dtSpaceOpen.value || dtSpaceAccount.value?.id !== accountId) return
+    dtSpacesError.value = describeError(error)
+  } finally {
+    if (seq === dtSpaceSeq) dtSpacesLoading.value = false
+  }
+}
+
+async function openSpacePicker(account: DingTalkAccount): Promise<void> {
+  dtSpaceAccount.value = account
+  dtSelectedSpaceIds.value = new Set()
+  dtSelectedFolders.value = {}
+  dtSpaceOpen.value = true
+  await loadDingTalkSpaces()
+}
+
+function closeSpacePicker(): void {
+  dtSpaceOpen.value = false
+  dtSpaceAccount.value = null
+  dtSpacesLoading.value = false
+  resetSpacePicker()
+}
+
+function ensureSpaceSelected(space: DingTalkSpace): void {
+  if (dtSelectedSpaceIds.value.has(space.space_id)) return
+  const next = new Set(dtSelectedSpaceIds.value)
+  next.add(space.space_id)
+  dtSelectedSpaceIds.value = next
+}
+
+function spaceCheckboxChecked(space: DingTalkSpace): boolean {
+  if (dtSelectedSpaceIds.value.has(space.space_id)) return true
+  return Boolean(space.root_source_id) && !dtSelectedFolders.value[space.space_id]
+}
+
+function spaceCheckboxDisabled(space: DingTalkSpace): boolean {
+  if (!space.readable) return true
+  return Boolean(space.root_source_id) && !dtSelectedFolders.value[space.space_id]
+}
+
+function toggleSpaceSelection(space: DingTalkSpace): void {
+  if (!space.readable) return
+  const next = new Set(dtSelectedSpaceIds.value)
+  if (next.has(space.space_id)) {
+    next.delete(space.space_id)
+    const folders = { ...dtSelectedFolders.value }
+    delete folders[space.space_id]
+    dtSelectedFolders.value = folders
+    if (dtBrowserSpaceId.value === space.space_id) dtBrowserSpaceId.value = ''
+  } else {
+    next.add(space.space_id)
+  }
+  dtSelectedSpaceIds.value = next
+}
+
+const dtSelectedCount = computed(
+  () =>
+    dtSpaces.value.filter(
+      (space) =>
+        space.readable &&
+        dtSelectedSpaceIds.value.has(space.space_id) &&
+        !(space.root_source_id && !dtSelectedFolders.value[space.space_id]),
+    ).length,
+)
+
+const dtBrowserCurrentPath = computed(() => {
+  const names = dtBrowserStack.value.slice(1).map((item) => item.name)
+  return names.length ? names.join(' / ') : '空间根目录'
+})
+
+async function loadBrowserFolders(folderId: string): Promise<void> {
+  const account = dtSpaceAccount.value
+  if (!account || !folderId) {
+    dtBrowserFolders.value = []
+    return
+  }
+  const seq = ++dtBrowserSeq
+  const spaceId = dtBrowserSpaceId.value
+  const accountId = account.id
+  dtBrowserLoading.value = true
+  dtBrowserError.value = ''
+  dtBrowserTruncated.value = false
+  try {
+    const res = await getDingTalkFolders(account.id, folderId)
+    if (seq !== dtBrowserSeq || dtBrowserSpaceId.value !== spaceId || dtSpaceAccount.value?.id !== accountId) return
+    dtBrowserFolders.value = Array.isArray(res?.folders) ? res.folders : []
+    dtBrowserTruncated.value = Boolean(res?.truncated)
+  } catch (error) {
+    if (seq !== dtBrowserSeq || dtBrowserSpaceId.value !== spaceId || dtSpaceAccount.value?.id !== accountId) return
+    dtBrowserFolders.value = []
+    dtBrowserError.value = describeError(error)
+  } finally {
+    if (seq === dtBrowserSeq) dtBrowserLoading.value = false
+  }
+}
+
+async function openSpaceBrowser(space: DingTalkSpace): Promise<void> {
+  if (!dtSpaceAccount.value || !space.readable) return
+  if (dtBrowserSpaceId.value === space.space_id) {
+    dtBrowserSeq += 1
+    dtBrowserSpaceId.value = ''
+    dtBrowserLoading.value = false
+    return
+  }
+  dtBrowserSeq += 1
+  if (!space.root_source_id) ensureSpaceSelected(space)
+  dtBrowserSpaceId.value = space.space_id
+  dtBrowserStack.value = [{ folder_id: space.root_folder_id, name: space.space_name }]
+  dtBrowserFolders.value = []
+  dtBrowserError.value = ''
+  dtBrowserTruncated.value = false
+  await loadBrowserFolders(space.root_folder_id)
+}
+
+async function browseInto(folder: DingTalkFolder): Promise<void> {
+  dtBrowserStack.value = [...dtBrowserStack.value, { folder_id: folder.folder_id, name: folder.name }]
+  await loadBrowserFolders(folder.folder_id)
+}
+
+async function browseTo(index: number): Promise<void> {
+  if (index < 0 || index >= dtBrowserStack.value.length) return
+  dtBrowserStack.value = dtBrowserStack.value.slice(0, index + 1)
+  await loadBrowserFolders(dtBrowserStack.value[index].folder_id)
+}
+
+function pickFolder(space: DingTalkSpace, folder: DingTalkFolder): void {
+  ensureSpaceSelected(space)
+  const parentPath = dtBrowserStack.value.slice(1).map((item) => item.name)
+  dtSelectedFolders.value = {
+    ...dtSelectedFolders.value,
+    [space.space_id]: {
+      folder_id: folder.folder_id,
+      folder_path: [...parentPath, folder.name].join('/'),
+      name: folder.name,
+    },
+  }
+  dtBrowserSpaceId.value = ''
+}
+
+function pickCurrentFolder(space: DingTalkSpace): void {
+  ensureSpaceSelected(space)
+  const stack = dtBrowserStack.value
+  if (stack.length <= 1) {
+    clearSelectedFolder(space.space_id)
+    dtBrowserSpaceId.value = ''
+    return
+  }
+  const last = stack[stack.length - 1]
+  dtSelectedFolders.value = {
+    ...dtSelectedFolders.value,
+    [space.space_id]: {
+      folder_id: last.folder_id,
+      folder_path: stack.slice(1).map((item) => item.name).join('/'),
+      name: last.name,
+    },
+  }
+  dtBrowserSpaceId.value = ''
+}
+
+function clearSelectedFolder(spaceId: string): void {
+  const folders = { ...dtSelectedFolders.value }
+  delete folders[spaceId]
+  dtSelectedFolders.value = folders
+  const space = dtSpaces.value.find((item) => item.space_id === spaceId)
+  if (space?.root_source_id) {
+    const next = new Set(dtSelectedSpaceIds.value)
+    next.delete(spaceId)
+    dtSelectedSpaceIds.value = next
+  }
+}
+
+async function confirmAddSpaces(): Promise<void> {
+  const account = dtSpaceAccount.value
+  if (!account || dtAddingSpaces.value) return
+  const seq = dtSpaceSeq
+  const accountId = account.id
+  const items: DingTalkAddSourceItem[] = []
+  for (const space of dtSpaces.value) {
+    if (!space.readable) continue
+    if (!dtSelectedSpaceIds.value.has(space.space_id)) continue
+    if (space.root_source_id && !dtSelectedFolders.value[space.space_id]) continue
+    const folder = dtSelectedFolders.value[space.space_id]
+    items.push({
+      space_id: space.space_id,
+      ...(folder
+        ? {
+            folder_id: folder.folder_id,
+            folder_path: folder.folder_path,
+            folder_name: folder.name,
+          }
+        : {}),
+      scan_depth: dtScanDepth.value,
+    })
+  }
+  if (!items.length) {
+    ElMessage.warning('请先勾选至少一个可访问的钉盘空间或子目录')
+    return
+  }
+  dtAddingSpaces.value = true
+  try {
+    const res = ctxRequest
+      ? await addDingTalkSources(account.id, items, ctxRequest)
+      : await addDingTalkSources(account.id, items)
+    const addedCount = res?.added?.length ?? 0
+    const dupCount = res?.duplicates?.length ?? 0
+    if (addedCount) {
+      dtFeedback.value = `已加入 ${addedCount} 个钉盘仓库源${dupCount ? `（${dupCount} 个已存在）` : ''}，正在刷新目录…`
+      ElMessage.success(`已加入 ${addedCount} 个钉盘仓库源`)
+    } else if (dupCount) {
+      dtFeedback.value = '所选空间或目录已经在仓库源列表中。'
+      ElMessage.info('所选空间或目录已经在仓库源列表中')
+    } else {
+      ElMessage.warning('没有新增仓库源')
+    }
+    const stillSameModal =
+      dtSpaceOpen.value && dtSpaceAccount.value?.id === accountId && dtSpaceSeq === seq
+    if (stillSameModal) closeSpacePicker()
+    await loadDingTalk(true)
+    await loadRepo()
+    if (addedCount) {
+      void onRefreshRepoCatalog().then(() => {
+        const suffix = repoRefreshFeedback.value ? `；${repoRefreshFeedback.value}` : ''
+        dtFeedback.value = `已加入 ${addedCount} 个钉盘仓库源${dupCount ? `（${dupCount} 个已存在）` : ''}${suffix}`
+      })
+    }
+  } catch (error) {
+    ElMessage.error(describeError(error))
+  } finally {
+    dtAddingSpaces.value = false
   }
 }
 
@@ -749,7 +1351,9 @@ async function onConfirmImport(): Promise<void> {
   }
   configImporting.value = true
   try {
-    const next = await importRepoConfig(text)
+    const next = ctxRequest
+      ? await importRepoConfig(text, ctxRequest)
+      : await importRepoConfig(text)
     applyRepoSettings(next)
     await refreshUnlocked()
     emitSettingsChanged()
@@ -777,7 +1381,9 @@ async function onRestoreConfig(): Promise<void> {
   }
   configRestoring.value = true
   try {
-    const next = await restoreRepoConfig()
+    const next = ctxRequest
+      ? await restoreRepoConfig(ctxRequest)
+      : await restoreRepoConfig()
     applyRepoSettings(next)
     await refreshUnlocked()
     emitSettingsChanged()
@@ -864,8 +1470,60 @@ async function onSavePluginSettings(): Promise<void> {
 
 /* ------------------------------------------------------------ 生命周期 */
 
+/** 读取「钉钉授权」等子 Tab 的一次性跳转意图，并清掉查询串避免刷新后重复切。 */
+function consumeSubTabIntent(): SubTab | null {
+  if (typeof window === 'undefined') return null
+  const hash = window.location.hash || ''
+  const match = hash.match(/[?&]sub=([^&]+)/)
+  if (!match) return null
+  let value = ''
+  try {
+    value = decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
+  if (!subTabs.some((tab) => tab.id === value)) return null
+  try {
+    const [path, query = ''] = hash.split('?')
+    const kept = query.split('&').filter((part) => part && !part.startsWith('sub='))
+    const nextHash = kept.length ? `${path}?${kept.join('&')}` : path
+    window.history.replaceState(window.history.state, '', nextHash || '#/settings')
+  } catch {
+    // 地址栏改写失败不影响本次切 Tab。
+  }
+  return value as SubTab
+}
+
+function applySubTabIntent(): boolean {
+  const wantSub = consumeSubTabIntent()
+  if (!wantSub) return false
+  activeTab.value = wantSub
+  if (wantSub === 'dingtalk') void loadDingTalk()
+  if (wantSub === 'publishing') void loadAppsForPublishing()
+  return true
+}
+
+function cleanupDingTalkOnLeave(): void {
+  stopLoginPolling()
+  if (dtCopyTimer !== undefined) {
+    clearTimeout(dtCopyTimer)
+    dtCopyTimer = undefined
+  }
+  const session = dtLoginSession.value
+  if (session && (session.status === 'starting' || session.status === 'pending')) {
+    void cancelDingTalkLogin(session.session_id).catch(() => undefined)
+  }
+  dtLoginOpen.value = false
+  dtLoginSession.value = null
+  dtSpaceOpen.value = false
+  dtSpaceAccount.value = null
+  dtSpacesLoading.value = false
+  resetSpacePicker()
+}
+
 onMounted(() => {
   const wantAddRepo = consumeAddRepoIntent()
+  applySubTabIntent()
   void loadPublishing()
   void loadPluginSettings()
   void loadAppsForPublishing()
@@ -877,8 +1535,17 @@ onMounted(() => {
 onActivated(() => {
   // 从「仓库」页点「添加仓库」跳过来时，页面可能已在 KeepAlive 缓存里：
   // 这里补一次定位，消费完查询串后不会重复加空行。
+  applySubTabIntent()
   if (!consumeAddRepoIntent()) return
   void loadRepo().then(() => quickAddRepoSource())
+})
+
+onBeforeUnmount(() => {
+  cleanupDingTalkOnLeave()
+})
+
+onDeactivated(() => {
+  cleanupDingTalkOnLeave()
 })
 </script>
 
@@ -886,7 +1553,7 @@ onActivated(() => {
   <div class="page apps-settings-page">
     <PageHead
       title="应用和仓库"
-      sub="资源源、资源服务、发布与分享、仓库配置备份，以及应用包内插件的自动部署偏好"
+      sub="资源源、钉钉授权与钉盘空间仓库、资源服务、发布与分享、配置备份与插件包偏好"
     >
       <template #actions>
         <button
@@ -928,6 +1595,11 @@ onActivated(() => {
         </div>
         <div v-if="repoLoading && !repoSettings" class="dim">正在读取仓库设置…</div>
         <template v-else>
+          <div class="finding repo-dingtalk-hint">
+            <Icon name="info" :size="14" />
+            <span>钉盘空间仓库在「钉钉授权」中按授权添加和管理；这里可修改名称、启用状态与扫描深度。</span>
+            <button class="btn btn-text repo-goto-dingtalk" type="button" @click="selectTab('dingtalk')">去钉钉授权</button>
+          </div>
           <div class="repo-default-token">
             <label class="field">
               <span class="field-label">
@@ -955,6 +1627,7 @@ onActivated(() => {
               v-for="(row, index) in repoSources"
               :key="row.id || index"
               class="repo-source-row"
+              :class="{ 'repo-source-row-dingtalk': row.protocol === 'dingtalk' }"
             >
               <label class="field">
                 <span class="field-label">名称</span>
@@ -966,78 +1639,121 @@ onActivated(() => {
                   placeholder="可留空，默认取地址"
                 />
               </label>
-              <label class="field repo-source-url-field">
-                <span class="field-label">URL</span>
-                <input
-                  :ref="(element: unknown) => setRepoUrlInput(element as Element | null, index)"
-                  v-model="row.url"
-                  class="input mono repo-source-url"
-                  type="text"
-                  spellcheck="false"
-                  :aria-label="`第 ${index + 1} 个资源源 URL`"
-                  placeholder="http://127.0.0.1:5090（可直接粘贴含中文的 URL）"
-                />
-              </label>
-              <label class="field">
-                <span class="field-label">协议</span>
-                <select
-                  v-model="row.protocol"
-                  class="select repo-source-protocol"
-                  :aria-label="`第 ${index + 1} 个资源源协议`"
+              <template v-if="row.protocol === 'dingtalk'">
+                <div class="field repo-source-dingtalk-info">
+                  <span class="field-label">钉盘目录</span>
+                  <div class="repo-dingtalk-dir">
+                    <Icon name="folder" :size="13" />
+                    <span>{{ row.space_name || '钉盘空间' }}{{ row.folder_path ? ` / ${row.folder_path}` : '' }}</span>
+                  </div>
+                  <span class="field-hint">授权：{{ dingTalkAccountName(row.auth_id) }} · 目录与授权在「钉钉授权」里管理</span>
+                </div>
+                <label class="field">
+                  <span class="field-label">扫描深度</span>
+                  <select
+                    v-model.number="row.scan_depth"
+                    class="select repo-source-depth"
+                    :aria-label="`第 ${index + 1} 个钉盘源扫描深度`"
+                  >
+                    <option :value="1">1 层（仅当前）</option>
+                    <option :value="2">2 层</option>
+                    <option :value="3">3 层</option>
+                    <option :value="4">4 层</option>
+                    <option :value="5">5 层</option>
+                  </select>
+                </label>
+                <label class="app-inline-check">
+                  <input
+                    v-model="row.enabled"
+                    type="checkbox"
+                    class="repo-source-enabled"
+                    :aria-label="`第 ${index + 1} 个资源源启用`"
+                  />
+                  <span>启用</span>
+                </label>
+                <button
+                  class="btn btn-text repo-source-remove"
+                  type="button"
+                  :title="`删除第 ${index + 1} 个资源源`"
+                  @click="removeRepoSource(index)"
                 >
-                  <option value="appbox">appbox</option>
-                  <option value="native">native</option>
-                </select>
-              </label>
-              <label class="field">
-                <span class="field-label">读令牌 <em class="dim">{{ row.token_mask || '未设置' }}</em></span>
-                <input
-                  v-model="row.token"
-                  class="input repo-source-token"
-                  type="password"
-                  autocomplete="new-password"
-                  :disabled="Boolean(row.is_public)"
-                  :aria-label="`第 ${index + 1} 个资源源读令牌`"
-                  :placeholder="row.is_public ? '公开源匿名访问，不发送令牌' : (row.token_mask ? '已设置，留空不改' : '私有源只读令牌')"
-                />
-              </label>
-              <label v-if="!row.is_public" class="field">
-                <span class="field-label">写令牌 <em class="dim">{{ row.write_token_mask || '未设置' }}</em></span>
-                <input
-                  v-model="row.write_token"
-                  class="input repo-source-write-token"
-                  type="password"
-                  autocomplete="new-password"
-                  :aria-label="`第 ${index + 1} 个资源源写令牌`"
-                  :placeholder="row.write_token_mask ? '已设置，留空不改' : '推送用写令牌（可空）'"
-                />
-              </label>
-              <label class="app-inline-check">
-                <input
-                  v-model="row.enabled"
-                  type="checkbox"
-                  class="repo-source-enabled"
-                  :aria-label="`第 ${index + 1} 个资源源启用`"
-                />
-                <span>启用</span>
-              </label>
-              <label class="app-inline-check" title="勾选后按匿名方式访问，不发送读令牌；公开源只读，保存后清除该源原有读写令牌">
-                <input
-                  v-model="row.is_public"
-                  type="checkbox"
-                  class="repo-source-public"
-                  :aria-label="`第 ${index + 1} 个资源源公开读取`"
-                />
-                <span>公开源（匿名访问，免令牌）</span>
-              </label>
-              <button
-                class="btn btn-text repo-source-remove"
-                type="button"
-                :title="`删除第 ${index + 1} 个资源源`"
-                @click="removeRepoSource(index)"
-              >
-                <Icon name="x" :size="14" />删除
-              </button>
+                  <Icon name="x" :size="14" />删除
+                </button>
+              </template>
+              <template v-else>
+                <label class="field repo-source-url-field">
+                  <span class="field-label">URL</span>
+                  <input
+                    :ref="(element: unknown) => setRepoUrlInput(element as Element | null, index)"
+                    v-model="row.url"
+                    class="input mono repo-source-url"
+                    type="text"
+                    spellcheck="false"
+                    :aria-label="`第 ${index + 1} 个资源源 URL`"
+                    placeholder="http://127.0.0.1:5090（可直接粘贴含中文的 URL）"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">协议</span>
+                  <select
+                    v-model="row.protocol"
+                    class="select repo-source-protocol"
+                    :aria-label="`第 ${index + 1} 个资源源协议`"
+                  >
+                    <option value="appbox">appbox</option>
+                    <option value="native">native</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span class="field-label">读令牌 <em class="dim">{{ row.token_mask || '未设置' }}</em></span>
+                  <input
+                    v-model="row.token"
+                    class="input repo-source-token"
+                    type="password"
+                    autocomplete="new-password"
+                    :disabled="Boolean(row.is_public)"
+                    :aria-label="`第 ${index + 1} 个资源源读令牌`"
+                    :placeholder="row.is_public ? '公开源匿名访问，不发送令牌' : (row.token_mask ? '已设置，留空不改' : '私有源只读令牌')"
+                  />
+                </label>
+                <label v-if="!row.is_public" class="field">
+                  <span class="field-label">写令牌 <em class="dim">{{ row.write_token_mask || '未设置' }}</em></span>
+                  <input
+                    v-model="row.write_token"
+                    class="input repo-source-write-token"
+                    type="password"
+                    autocomplete="new-password"
+                    :aria-label="`第 ${index + 1} 个资源源写令牌`"
+                    :placeholder="row.write_token_mask ? '已设置，留空不改' : '推送用写令牌（可空）'"
+                  />
+                </label>
+                <label class="app-inline-check">
+                  <input
+                    v-model="row.enabled"
+                    type="checkbox"
+                    class="repo-source-enabled"
+                    :aria-label="`第 ${index + 1} 个资源源启用`"
+                  />
+                  <span>启用</span>
+                </label>
+                <label class="app-inline-check" title="勾选后按匿名方式访问，不发送读令牌；公开源只读，保存后清除该源原有读写令牌">
+                  <input
+                    v-model="row.is_public"
+                    type="checkbox"
+                    class="repo-source-public"
+                    :aria-label="`第 ${index + 1} 个资源源公开读取`"
+                  />
+                  <span>公开源（匿名访问，免令牌）</span>
+                </label>
+                <button
+                  class="btn btn-text repo-source-remove"
+                  type="button"
+                  :title="`删除第 ${index + 1} 个资源源`"
+                  @click="removeRepoSource(index)"
+                >
+                  <Icon name="x" :size="14" />删除
+                </button>
+              </template>
               <p
                 v-if="repoSourceStatusText(row)"
                 class="repo-source-status"
@@ -1095,6 +1811,123 @@ onActivated(() => {
             </button>
           </div>
         </template>
+      </Card>
+    </div>
+
+    <!-- ------------------------------------------------------ 钉钉授权 -->
+    <div v-else-if="activeTab === 'dingtalk'" class="stack dt-settings">
+      <Card
+        title="钉钉授权"
+        note="列表管理多个钉钉授权，并基于授权把可访问的钉盘空间或子目录加入仓库源"
+        class="dt-accounts-card"
+      >
+        <div v-if="dtError" class="finding bad dt-error">
+          <Icon name="alert" :size="14" />读取钉钉授权失败：{{ dtError }}
+        </div>
+
+        <div class="dt-dws-row">
+          <div class="dt-dws-status">
+            <StatusPill
+              :tone="dtSettings?.dws_available ? 'normal' : 'fault'"
+              :text="dtSettings?.dws_available ? 'dws 可用' : '未检测到 dws'"
+            />
+            <span v-if="dtSettings?.dws_resolved_path" class="mono dim dt-dws-resolved">{{ dtSettings.dws_resolved_path }}</span>
+            <span v-else-if="dtSettings?.dws_error" class="dim dt-dws-error">{{ dtSettings.dws_error }}</span>
+          </div>
+          <div class="dt-dws-config">
+            <label class="field dt-dws-field">
+              <span class="field-label">dws 路径（可留空自动探测）</span>
+              <input
+                v-model="dtDwsPath"
+                class="input mono dt-dws-path"
+                type="text"
+                spellcheck="false"
+                aria-label="dws 可执行文件路径"
+                placeholder="留空自动探测 PATH；也可填 dws 可执行文件或所在目录"
+              />
+            </label>
+            <button
+              class="btn dt-dws-save"
+              type="button"
+              :disabled="dtSavingPath || dtLoading"
+              @click="onSaveDwsPath"
+            >
+              <Icon name="check" :size="14" />{{ dtSavingPath ? '保存中…' : '保存路径' }}
+            </button>
+            <button class="btn dt-refresh" type="button" :disabled="dtLoading" @click="loadDingTalk()">
+              <Icon name="refresh" :size="14" />{{ dtLoading ? '读取中…' : '刷新' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="dt-actions">
+          <button
+            class="btn btn-primary dt-add-account"
+            type="button"
+            :disabled="dtLoginBusy || dtLoading || dtSettings?.dws_available === false"
+            @click="openLoginModal()"
+          >
+            <Icon name="plus" :size="14" />添加钉钉授权
+          </button>
+          <span class="field-hint">
+            支持添加多个账号；每个授权在 apphub 数据目录下使用独立隔离的 dws 配置，不改动系统钉钉登录，也不会与本地 ~/.dws 冲突。
+          </span>
+        </div>
+
+        <div v-if="dtFeedback" class="finding ok dt-feedback">
+          <Icon name="check" :size="14" />
+          <span>{{ dtFeedback }}</span>
+          <button class="btn btn-text dt-goto-sources" type="button" @click="selectTab('sources')">去资源源</button>
+        </div>
+
+        <div v-if="dtLoading && !dtLoaded" class="dim dt-loading">正在读取钉钉授权…</div>
+        <div v-else-if="!dtAccounts.length" class="empty dt-empty">
+          <div class="empty-title">还没有钉钉授权</div>
+          <p class="dim">
+            点击「添加钉钉授权」，在弹出的钉钉授权页面完成授权后，即可按授权选择空间或子目录加入仓库源。
+          </p>
+        </div>
+        <div v-else class="dt-account-list">
+          <div
+            v-for="account in dtAccounts"
+            :key="account.id"
+            class="dt-account-row"
+            :data-account-id="account.id"
+          >
+            <div class="dt-account-main">
+              <div class="dt-account-name">
+                <Icon name="users" :size="15" />
+                <span>{{ account.display_name || account.user_name || account.id }}</span>
+                <StatusPill
+                  :tone="dingTalkStatusTone(account)"
+                  :text="dingTalkStatusText(account)"
+                />
+              </div>
+              <div class="dt-account-meta dim">
+                {{ account.corp_name || '未知企业' }} · {{ account.user_name || '未知用户' }} · 关联仓库源 {{ account.source_count }} 个
+              </div>
+              <div v-if="account.last_error" class="dt-account-error">
+                <Icon name="alert" :size="13" />{{ account.last_error }}
+              </div>
+            </div>
+            <div class="dt-account-actions">
+              <button class="btn dt-select-spaces" type="button" @click="openSpacePicker(account)">
+                <Icon name="folder" :size="14" />选择空间加入仓库
+              </button>
+              <button class="btn btn-text dt-reauth" type="button" @click="openLoginModal(account)">
+                重新授权
+              </button>
+              <button
+                class="btn btn-text btn-danger dt-delete-account"
+                type="button"
+                :disabled="dtDeletingId === account.id"
+                @click="onDeleteAccount(account)"
+              >
+                {{ dtDeletingId === account.id ? '删除中…' : '删除' }}
+              </button>
+            </div>
+          </div>
+        </div>
       </Card>
     </div>
 
@@ -1252,7 +2085,7 @@ onActivated(() => {
             >
               <Icon name="upload" :size="14" />{{ pushBusy ? '推送中…' : '推送到资源源' }}
             </button>
-            <span class="field-hint">公开源只读、不参与推送；发布快照只在本机资源服务中可见。</span>
+            <span class="field-hint">公开源只读、不参与推送；推送到钉盘源会生成「名称_版本.zip」与同名 AppItem .yml；发布快照只在本机资源服务中可见。</span>
           </div>
         </div>
 
@@ -1490,6 +2323,274 @@ onActivated(() => {
           </button>
         </div>
       </Card>
+    </div>
+
+    <!-- 钉钉授权：弹出官方授权页（dws 隔离 OAuth），轮询直到拿到授权 -->
+    <div v-if="dtLoginOpen" class="modal-mask" @click.self="closeLoginModal">
+      <div class="modal dt-login-modal" role="dialog" aria-modal="true" aria-label="钉钉授权">
+        <div class="modal-head">
+          <Icon name="users" :size="18" />
+          <div>
+            <h3>{{ dtLoginTarget ? '重新授权钉钉账号' : '添加钉钉授权' }}</h3>
+            <div class="modal-note">
+              在钉钉官方授权页完成授权；apphub 使用独立隔离目录保存，不改动系统 ~/.dws
+            </div>
+          </div>
+          <button
+            class="icon-btn"
+            type="button"
+            style="margin-left: auto"
+            aria-label="关闭钉钉授权"
+            @click="closeLoginModal"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+
+        <div v-if="dtLoginError" class="finding bad dt-login-error">
+          <Icon name="alert" :size="14" />{{ dtLoginError }}
+        </div>
+
+        <template v-if="dtLoginSession?.status === 'success'">
+          <div class="finding ok dt-login-success">
+            <Icon name="check" :size="14" />
+            <span>
+              授权成功：{{ dtLoginSession.account?.display_name || dtLoginSession.account?.user_name || '钉钉账号' }}
+              <template v-if="dtLoginSession.account?.corp_name">（{{ dtLoginSession.account.corp_name }}）</template>
+            </span>
+          </div>
+          <div class="modal-actions">
+            <span class="spacer" />
+            <button class="btn btn-primary dt-login-done" type="button" @click="closeLoginModal">完成</button>
+          </div>
+        </template>
+        <template v-else>
+          <p class="dt-login-step">1. 点击下方按钮打开钉钉授权页面，在钉钉中扫码或确认授权。</p>
+          <div class="dt-login-link-row">
+            <a
+              v-if="dtLoginSession?.auth_url"
+              class="btn btn-primary dt-login-open"
+              :href="dtLoginSession.auth_url"
+              target="_blank"
+              rel="noopener"
+            >
+              <Icon name="hand" :size="14" />打开钉钉授权页面
+            </a>
+            <button
+              v-if="dtLoginSession?.auth_url"
+              class="btn dt-login-copy"
+              type="button"
+              @click="copyAuthUrl"
+            >
+              复制授权链接
+            </button>
+            <span v-if="dtLoginSession?.auth_url" class="dim dt-login-wait">等待授权中…</span>
+            <span v-else class="dim dt-login-wait">
+              {{ dtLoginBusy ? '正在启动钉钉授权…' : '正在等待钉钉返回授权链接…' }}
+            </span>
+          </div>
+          <p v-if="dtCopyHint" class="field-hint dt-copy-hint">{{ dtCopyHint }}</p>
+          <p class="dim dt-login-hint">
+            授权页面是钉钉官方 OAuth 页面。若浏览器没有自动弹出，请点「打开钉钉授权页面」或复制链接到浏览器；
+            授权成功后本窗口会自动刷新状态。
+          </p>
+          <div class="modal-actions">
+            <button class="btn dt-login-cancel" type="button" @click="closeLoginModal">取消</button>
+            <span class="spacer" />
+            <button
+              class="btn dt-login-refresh"
+              type="button"
+              :disabled="!dtLoginSession"
+              @click="pollLoginOnce"
+            >
+              <Icon name="refresh" :size="14" />刷新授权状态
+            </button>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- 基于授权选择钉盘空间/子目录加入仓库源 -->
+    <div v-if="dtSpaceOpen" class="modal-mask" @click.self="closeSpacePicker">
+      <div class="modal dt-space-modal" role="dialog" aria-modal="true" aria-label="选择钉盘空间加入仓库">
+        <div class="modal-head">
+          <Icon name="folder" :size="18" />
+          <div>
+            <h3>选择钉盘空间加入仓库</h3>
+            <div class="modal-note">
+              {{ dtSpaceAccount?.display_name || '钉钉账号' }} · {{ dtSpaceAccount?.corp_name || '' }}；
+              勾选要加入仓库源的空间，也可进入子目录只添加某个目录
+            </div>
+          </div>
+          <button
+            class="icon-btn"
+            type="button"
+            style="margin-left: auto"
+            aria-label="关闭空间选择"
+            @click="closeSpacePicker"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+
+        <div v-if="dtSpacesError" class="finding bad dt-spaces-error">
+          <Icon name="alert" :size="14" />{{ dtSpacesError }}
+        </div>
+        <div v-if="dtSpacesLoading" class="dim dt-spaces-loading">
+          正在读取该授权的钉盘空间并探测访问权限…
+        </div>
+        <div v-else-if="!dtSpaces.length" class="empty dt-spaces-empty">
+          <div class="empty-title">该授权下没有可见的钉盘空间</div>
+          请确认账号已在相应企业/钉盘空间中，或重新授权。
+        </div>
+        <div v-else class="dt-space-list">
+          <div
+            v-for="space in dtSpaces"
+            :key="space.space_id"
+            class="dt-space-item"
+            :class="{ 'is-disabled': !space.readable }"
+            :data-space-id="space.space_id"
+          >
+            <div class="dt-space-head">
+              <label class="app-inline-check dt-space-check-label">
+                <input
+                  type="checkbox"
+                  class="dt-space-check"
+                  :checked="spaceCheckboxChecked(space)"
+                  :disabled="spaceCheckboxDisabled(space)"
+                  :aria-label="`选择钉盘空间 ${space.space_name}`"
+                  @change="toggleSpaceSelection(space)"
+                />
+                <span class="dt-space-name">{{ space.space_name }}</span>
+              </label>
+              <StatusPill
+                :tone="space.readable ? 'normal' : 'fault'"
+                :text="space.readable ? (space.space_type === 'mySpace' ? '我的文件' : '企业空间') : '无权访问'"
+              />
+              <span v-if="space.root_source_id" class="dt-space-tag">已在仓库源中</span>
+              <span v-else-if="(space.source_count || 0) > 0" class="dt-space-tag">
+                已添加 {{ space.source_count }} 个子目录
+              </span>
+              <button
+                v-if="space.readable"
+                class="btn btn-text dt-space-browse"
+                type="button"
+                @click="openSpaceBrowser(space)"
+              >
+                {{ dtBrowserSpaceId === space.space_id ? '收起子目录' : '选择子目录' }}
+              </button>
+            </div>
+            <div v-if="!space.readable && space.error" class="dt-space-error dim">{{ space.error }}</div>
+            <div v-if="dtSelectedFolders[space.space_id]" class="dt-space-picked">
+              <Icon name="folder" :size="13" />
+              已选子目录：<b>{{ dtSelectedFolders[space.space_id].folder_path }}</b>
+              <button
+                class="btn btn-text dt-space-use-root"
+                type="button"
+                @click="clearSelectedFolder(space.space_id)"
+              >
+                改用空间根目录
+              </button>
+            </div>
+            <div v-if="dtBrowserSpaceId === space.space_id" class="dt-folder-browser">
+              <div class="dt-folder-crumbs">
+                <template v-for="(crumb, crumbIndex) in dtBrowserStack" :key="crumb.folder_id">
+                  <button
+                    class="btn btn-text dt-folder-crumb"
+                    type="button"
+                    @click="browseTo(crumbIndex)"
+                  >
+                    {{ crumb.name }}
+                  </button>
+                  <span v-if="crumbIndex < dtBrowserStack.length - 1" class="dim">/</span>
+                </template>
+              </div>
+              <div v-if="dtBrowserError" class="finding bad dt-browser-error">
+                <Icon name="alert" :size="14" />{{ dtBrowserError }}
+              </div>
+              <template v-else>
+                <p v-if="dtBrowserTruncated" class="field-hint dt-browser-truncated">
+                  子目录较多，仅显示前一部分；可继续进入已显示的目录。
+                </p>
+                <div v-if="dtBrowserLoading" class="dim dt-browser-loading">正在读取子目录…</div>
+                <div v-else-if="!dtBrowserFolders.length" class="dim dt-browser-empty">
+                  当前目录没有子文件夹
+                </div>
+                <div v-else class="dt-folder-list">
+                  <div
+                    v-for="folder in dtBrowserFolders"
+                    :key="folder.folder_id"
+                    class="dt-folder-row"
+                  >
+                    <span class="dt-folder-name"><Icon name="folder" :size="13" />{{ folder.name }}</span>
+                    <span class="dt-folder-actions">
+                      <button
+                        class="btn btn-text dt-folder-enter"
+                        type="button"
+                        @click="browseInto(folder)"
+                      >
+                        进入
+                      </button>
+                      <button
+                        class="btn dt-folder-pick"
+                        type="button"
+                        @click="pickFolder(space, folder)"
+                      >
+                        选此目录
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </template>
+              <div class="dt-browser-foot">
+                <span class="dim">当前目录：{{ dtBrowserCurrentPath }}</span>
+                <button
+                  class="btn dt-folder-pick-current"
+                  type="button"
+                  :disabled="dtBrowserLoading"
+                  @click="pickCurrentFolder(space)"
+                >
+                  选择当前目录加入
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="dt-depth-row">
+          <label class="field dt-depth-field">
+            <span class="field-label">递归扫描深度</span>
+            <select
+              v-model.number="dtScanDepth"
+              class="select dt-scan-depth"
+              aria-label="钉盘仓库递归扫描深度"
+            >
+              <option :value="1">1 层（仅所选目录）</option>
+              <option :value="2">2 层</option>
+              <option :value="3">3 层（推荐）</option>
+              <option :value="4">4 层</option>
+              <option :value="5">5 层</option>
+            </select>
+          </label>
+          <span class="field-hint">
+            默认 3 层：能扫到「空间/子目录/应用包」这种常见结构；更深层可在资源源里按需调整。
+          </span>
+        </div>
+
+        <div class="modal-actions dt-space-actions">
+          <span class="dim dt-selected-count">已选 {{ dtSelectedCount }} 个空间</span>
+          <span class="spacer" />
+          <button class="btn dt-space-cancel" type="button" @click="closeSpacePicker">取消</button>
+          <button
+            class="btn btn-primary dt-space-add"
+            type="button"
+            :disabled="dtAddingSpaces || dtSelectedCount === 0"
+            @click="confirmAddSpaces"
+          >
+            <Icon name="check" :size="14" />{{ dtAddingSpaces ? '添加中…' : '添加选中空间' }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -1732,9 +2833,341 @@ onActivated(() => {
   gap: 10px;
 }
 
+/* ------------------------------------------------------ 钉钉授权 / 钉盘仓库 */
+.repo-dingtalk-hint {
+  align-items: center;
+  margin: 0 0 12px;
+}
+
+.repo-goto-dingtalk {
+  margin-left: auto;
+}
+
+.repo-source-row-dingtalk {
+  grid-template-columns: 140px minmax(240px, 1fr) 130px auto auto;
+  align-items: end;
+}
+
+.repo-source-dingtalk-info {
+  gap: 4px;
+}
+
+.repo-dingtalk-dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-h);
+  padding: 0 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--surface, #fff);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dt-dws-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-card);
+  background: var(--raised);
+}
+
+.dt-dws-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.dt-dws-resolved,
+.dt-dws-error {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.dt-dws-config {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) auto auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.dt-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.dt-feedback {
+  margin: 12px 0 0;
+  align-items: center;
+}
+
+.dt-goto-sources {
+  margin-left: auto;
+}
+
+.dt-loading,
+.dt-empty {
+  margin-top: 12px;
+}
+
+.dt-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.dt-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-card);
+  background: var(--raised);
+}
+
+.dt-account-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dt-account-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dt-account-meta {
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.dt-account-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--fault-ink);
+}
+
+.dt-account-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dt-login-modal {
+  width: min(600px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dt-space-modal {
+  width: min(720px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dt-login-step {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.dt-login-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dt-login-wait {
+  font-size: 12px;
+}
+
+.dt-login-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.dt-space-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 48vh;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.dt-space-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-card);
+  background: var(--raised);
+}
+
+.dt-space-item.is-disabled {
+  opacity: 0.72;
+}
+
+.dt-space-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dt-space-check-label {
+  min-width: 0;
+}
+
+.dt-space-name {
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dt-space-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.dt-space-browse {
+  margin-left: auto;
+}
+
+.dt-space-error {
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.dt-space-picked {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+.dt-folder-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--rule);
+}
+
+.dt-folder-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.dt-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow: auto;
+}
+
+.dt-folder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--surface, #fff);
+}
+
+.dt-folder-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dt-folder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dt-browser-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.dt-depth-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+}
+
+.dt-depth-field {
+  min-width: 170px;
+}
+
+.dt-space-actions {
+  margin-top: 0;
+  align-items: center;
+}
+
 @media (max-width: 1100px) {
   .repo-source-row {
     grid-template-columns: 1fr 1fr;
+  }
+  .repo-source-row-dingtalk {
+    grid-template-columns: 1fr 1fr;
+  }
+  .dt-dws-config {
+    grid-template-columns: 1fr;
   }
 }
 </style>

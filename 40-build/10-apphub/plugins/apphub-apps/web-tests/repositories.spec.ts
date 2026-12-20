@@ -560,4 +560,58 @@ describe('版本分组和历史任务', () => {
     expect(wrapper.findAll('.repo-task')).toHaveLength(5)
     wrapper.unmount()
   })
+
+  it('钉盘条目展示完整路径、目录、包文件与 AppItem 描述，下载确认里同样可见', async () => {
+    const item = makeItem({
+      source_id: 'dd-src',
+      source_name: '示例软件空间',
+      app_key: 'DemoApp',
+      version: '1.2.3',
+      name: 'DemoApp',
+      description: '钉盘应用包：旧兜底路径',
+      init_file: 'DemoApp.exe',
+      item_type: 3,
+      rel_path: '示例子目录/DemoApp_1.2.3.zip',
+      protocol: 'dingtalk',
+      space_name: '示例软件空间',
+      folder_path: '示例应用目录/示例子目录',
+      zip_name: 'DemoApp_1.2.3.zip',
+      full_path: '示例软件空间/示例应用目录/示例子目录/DemoApp_1.2.3.zip',
+      yml_name: 'DemoApp_1.2.3.yml',
+      source_kind: 'appitem',
+    })
+    vi.mocked(listRepositories).mockResolvedValue(
+      makeCatalog([item], {
+        sources: [
+          {
+            id: 'dd-src',
+            name: '示例软件空间',
+            protocol: 'dingtalk',
+            enabled: true,
+            is_public: false,
+            last_ok_at: 1_800_000_000,
+            last_error: '',
+            stale: false,
+            entry_count: 1,
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountRepositories()
+    const path = wrapper.get('.repo-path').text()
+    expect(path).toContain('钉盘路径')
+    expect(path).toContain('示例软件空间')
+    expect(path).toContain('示例应用目录/示例子目录')
+    expect(path).toContain('DemoApp_1.2.3.zip')
+    expect(wrapper.get('.repo-path-meta').text()).toContain('DemoApp_1.2.3.yml')
+    // 旧缓存的默认“钉盘应用包：…”描述不再与独立路径行重复。
+    expect(wrapper.find('.repo-desc').exists()).toBe(false)
+
+    await wrapper.get('.repo-download').trigger('click')
+    await flushPromises()
+    const modalPath = wrapper.get('.repo-download-path').text()
+    expect(modalPath).toContain('示例软件空间/示例应用目录/示例子目录/DemoApp_1.2.3.zip')
+    expect(wrapper.text()).toContain('DemoApp_1.2.3.yml')
+    wrapper.unmount()
+  })
 })

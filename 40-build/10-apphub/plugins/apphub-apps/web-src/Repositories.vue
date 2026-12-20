@@ -12,7 +12,7 @@ import {
 } from '@apphub/sdk'
 import AppEntry from './ui/AppEntry.vue'
 import PluginDeployStatus from './ui/PluginDeployStatus.vue'
-import { repoInfo } from './lib/entry-info'
+import { catalogPathInfo, catalogPathText, repoInfo } from './lib/entry-info'
 import { readAutoDeployPluginsPreference } from './lib/plugin-deploy'
 import { listApps, openApp } from './api/apps'
 import type { CatalogItem, CatalogResult, RepositorySettings } from './api/repositories'
@@ -100,6 +100,28 @@ const groups = computed(() => {
 function entryInfo(item: CatalogItem, versions?: CatalogItem[]) {
   const source = catalog.value?.sources.find(source => source.id === item.source_id)
   return repoInfo(item, itemStatus(item).text, source?.last_ok_at, versions)
+}
+function itemPathSpace(item: CatalogItem): string {
+  return catalogPathInfo(item)?.space || ''
+}
+function itemPathFolder(item: CatalogItem): string {
+  return catalogPathInfo(item)?.folder || ''
+}
+function itemPathFile(item: CatalogItem): string {
+  return catalogPathInfo(item)?.file || ''
+}
+function itemPathYml(item: CatalogItem): string {
+  return catalogPathInfo(item)?.yml || ''
+}
+function itemPathText(item: CatalogItem): string {
+  return catalogPathText(item)
+}
+function itemDescription(item: CatalogItem): string {
+  const text = String(item.description || '').trim()
+  if (!text) return ''
+  // 文件名规则条目的兜底描述就是相对路径；现在已有专门路径行，避免重复占位。
+  if (text.startsWith('钉盘应用包：') && catalogPathInfo(item)) return ''
+  return text
 }
 function toggleVersions(key: string): void {
   if (expandedKeys.value.has(key)) expandedKeys.value.delete(key)
@@ -758,6 +780,9 @@ function applyFilters(): void {
       sub="从已配置的资源源检索、下载并安装应用；下载完成后可直接打开"
     >
       <template #actions>
+        <a class="btn repo-dingtalk-entry" href="#/settings?tab=apphub-apps&sub=dingtalk">
+          <Icon name="users" :size="14" />钉钉授权
+        </a>
         <a class="btn btn-primary repo-add-repo" href="#/settings?tab=apphub-apps&addRepo=1">
           <Icon name="plus" :size="14" />添加仓库
         </a>
@@ -782,7 +807,8 @@ function applyFilters(): void {
     <div v-else-if="settings && !unlocked" class="empty repo-locked">
       <div class="empty-title">仓库未解锁</div>
       <p class="repo-locked-note">
-        请在设置里至少配置一个启用的资源源。私有源需要读令牌，公开源勾选“公开源（免令牌）”后可直接使用。
+        请在设置里至少配置一个启用的资源源（appbox / native），或在「钉钉授权」里添加钉盘空间作为仓库源。
+        私有源需要读令牌，公开源勾选“公开源（免令牌）”后可直接使用。
       </p>
       <a class="btn btn-primary repo-locked-settings" href="#/settings?tab=apphub-apps&addRepo=1">
         <Icon name="gear" :size="14" />去设置并添加仓库
@@ -798,7 +824,7 @@ function applyFilters(): void {
         <div class="repo-manual-actions">
           <p class="dim">
             <template v-if="manualSources.length">填写应用标识、版本和 ZIP 直链。名称可留空，默认使用应用标识。</template>
-            <template v-else>请先启用 HTTP(S) 仓库。本机目录源不支持添加网络直链。</template>
+            <template v-else>请先启用 HTTP(S) 仓库；钉盘源请在「钉钉授权」中选择空间后刷新目录。</template>
           </p>
           <button class="btn repo-manual-toggle" :disabled="!manualSources.length" type="button" @click="openManualForm">
             <Icon name="plus" :size="14" />{{ showManualForm ? '收起表单' : '添加直链条目' }}
@@ -1051,8 +1077,27 @@ function applyFilters(): void {
                   />
                   <span v-if="item.manual" class="repo-manual-tag">手动</span>
                 </div>
-                <div v-if="item.description" class="repo-desc">
-                  {{ item.description }}
+                <div v-if="itemPathText(item)" class="repo-path" :title="itemPathText(item)">
+                  <Icon name="folder" :size="12" />
+                  <span class="repo-path-label">钉盘路径</span>
+                  <span class="repo-path-sep">：</span>
+                  <template v-if="itemPathSpace(item)">
+                    <span class="repo-path-space">{{ itemPathSpace(item) }}</span>
+                  </template>
+                  <template v-if="itemPathFolder(item)">
+                    <span v-if="itemPathSpace(item)" class="repo-path-sep"> / </span>
+                    <span class="repo-path-folder">{{ itemPathFolder(item) }}</span>
+                  </template>
+                  <template v-if="itemPathFile(item)">
+                    <span v-if="itemPathSpace(item) || itemPathFolder(item)" class="repo-path-sep"> / </span>
+                    <span class="repo-path-file">{{ itemPathFile(item) }}</span>
+                  </template>
+                </div>
+                <div v-if="itemPathYml(item)" class="repo-path-meta">
+                  AppItem 描述：{{ itemPathYml(item) }}（优先于文件名规则）
+                </div>
+                <div v-if="itemDescription(item)" class="repo-desc">
+                  {{ itemDescription(item) }}
                 </div>
                 </div>
                 </AppEntry>
@@ -1184,6 +1229,22 @@ function applyFilters(): void {
           </button>
         </div>
 
+        <div v-if="itemPathText(downloadTarget)" class="repo-download-path">
+          <Icon name="folder" :size="13" />
+          <span class="repo-download-path-label">钉盘路径</span>
+          <span class="repo-download-path-value">{{ itemPathText(downloadTarget) }}</span>
+        </div>
+        <div
+          v-if="itemPathYml(downloadTarget)"
+          class="repo-download-path repo-download-path-secondary"
+        >
+          <Icon name="list" :size="13" />
+          <span class="repo-download-path-label">AppItem 描述</span>
+          <span class="repo-download-path-value">
+            {{ itemPathYml(downloadTarget) }}（优先于文件名规则）
+          </span>
+        </div>
+
         <div v-if="downloadTarget.plugin_hint === true" class="finding repo-download-plugin-hint">
           <Icon name="chip" :size="14" />该安装包在仓库目录中标记为含 apphub 插件
         </div>
@@ -1310,6 +1371,49 @@ function applyFilters(): void {
   white-space: nowrap;
 }
 
+.repo-path {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  margin-top: 4px;
+  max-width: 560px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.repo-path > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.repo-path-label,
+.repo-path-sep {
+  color: var(--faint);
+}
+
+.repo-path-space,
+.repo-path-folder {
+  color: var(--text);
+}
+
+.repo-path-file {
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.repo-path-meta {
+  margin-top: 2px;
+  max-width: 560px;
+  font-size: 11px;
+  color: var(--faint);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .repo-table .actions .btn + .btn {
   margin-left: 6px;
 }
@@ -1390,6 +1494,42 @@ function applyFilters(): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.repo-download-path {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-control);
+  background: var(--raised);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.repo-download-path > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.repo-download-path-label {
+  flex: none;
+  color: var(--muted);
+}
+
+.repo-download-path-value {
+  min-width: 0;
+  color: var(--text);
+}
+
+.repo-download-path-secondary {
+  background: transparent;
+  border-style: dashed;
+  color: var(--muted);
 }
 
 .repo-download-plugin-hint {

@@ -91,6 +91,61 @@ function catalogIcon(item: CatalogItem): string | undefined {
   })
 }
 
+export interface CatalogPathInfo {
+  space: string
+  folder: string
+  file: string
+  full: string
+  yml: string
+  sourceKind: string
+}
+
+function cleanPosix(value?: string | null): string {
+  return String(value || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((part) => part && part !== '.')
+    .join('/')
+}
+
+/**
+ * 钉盘条目的路径拆解：空间 / 目录（相对空间根）/ zip 文件 / 完整路径 / 配套 yml。
+ * 旧缓存没有新字段时用 rel_path 反推；非钉盘条目返回 null。
+ */
+export function catalogPathInfo(item: CatalogItem): CatalogPathInfo | null {
+  const dingtalk = item.protocol === 'dingtalk' || Boolean(item.space_name) || Boolean(item.full_path) || Boolean(item.rel_path)
+  if (!dingtalk) return null
+  const rel = cleanPosix(item.rel_path)
+  const relFolder = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''
+  const relFile = rel ? rel.slice(rel.lastIndexOf('/') + 1) : ''
+  // 新接口会直接给 space_name；旧缓存没有时退回来源名，至少能显示来源。
+  const space = cleanPosix(item.space_name || (item.protocol === 'dingtalk' ? item.source_name : ''))
+  const folder = cleanPosix(item.folder_path ?? relFolder)
+  const file = cleanPosix(item.zip_name || relFile)
+  const full = cleanPosix(item.full_path || [space, folder, file].filter(Boolean).join('/'))
+  const sourceKind = String(item.source_kind || '')
+  const yml =
+    sourceKind === 'appitem' || (!sourceKind && item.yml_name)
+      ? cleanPosix(item.yml_name)
+      : ''
+  if (!space && !folder && !file && !full) return null
+  return {
+    space,
+    folder,
+    file,
+    full,
+    yml,
+    sourceKind,
+  }
+}
+
+/** 完整显示路径：`空间/目录/包.zip`；没有钉盘路径时返回空串。 */
+export function catalogPathText(item: CatalogItem): string {
+  const info = catalogPathInfo(item)
+  if (!info) return ''
+  return info.full || [info.space, info.folder, info.file].filter(Boolean).join('/')
+}
+
 export function repoInfo(item: CatalogItem, state: string, syncTime?: number | null, group?: CatalogItem[]): EntryInfo {
   const packaged = [0, 3].includes(item.item_type)
   const [type, symbol] = entryType(item.init_file || item.name, packaged)
@@ -98,6 +153,13 @@ export function repoInfo(item: CatalogItem, state: string, syncTime?: number | n
   const installed = group?.find(v => v.app_id && v.install_id) || item
   const localPath = installed.app_id && installed.install_id ? installedIcon(installed.app_id, installed.install_id) : undefined
   const remotePath = catalogIcon(iconItem)
+  const path = catalogPathInfo(item)
+  const sourceKindText =
+    path?.sourceKind === 'appitem'
+      ? 'AppItem yml（优先于文件名）'
+      : path?.sourceKind === 'filename'
+        ? '文件名（名称_版本.zip）'
+        : ''
   return {
     name: item.name || item.app_key, key: item.app_key, version: item.version, type: packaged ? '应用包' : type,
     symbol: packaged ? 'layers' : symbol, iconPath: remotePath || localPath,
@@ -108,6 +170,12 @@ export function repoInfo(item: CatalogItem, state: string, syncTime?: number | n
       [item.manual ? '本机登记' : '目录收录', displayTime(item.catalog_updated_at)],
       ['仓库同步', displayTime(syncTime)], ['来源', item.source_name || item.source_id], ['来源 ID', item.source_id],
       ['分类', item.category || '未分类'], ['状态', state], ['大小', item.size_text || '未提供'],
+      ['钉盘空间', path?.space],
+      ['钉盘目录', path ? (path.folder || '空间根目录') : ''],
+      ['钉盘包文件', path?.file],
+      ['钉盘完整路径', path?.full],
+      ['AppItem 描述', path?.yml ? `${path.yml}（优先于文件名规则）` : ''],
+      ['识别方式', sourceKindText],
       ['启动入口', safeLocation(item.init_file)], ['摘要', item.digest || '源未提供'], ['安装 ID', item.install_id],
       ['任务 ID', item.transfer_id],
     ],
