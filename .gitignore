@@ -29,6 +29,9 @@ dist-wheel/
 40-build/10-apphub/.tmp_probe/
 40-build/10-apphub/examples/out/
 
+# 本机运行实例（独立 home、钉盘授权与运行数据，不入库）
+instances/
+
 # 前端与插件构建产物
 40-build/10-apphub/web/node_modules/
 40-build/10-apphub/web/dist/
