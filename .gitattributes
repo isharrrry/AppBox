@@ -9,3 +9,4 @@
 *.whl binary
 
 # 语言统计：业务代码以 Python 为主，构建产物与依赖不入库
+*.md linguist-documentation
