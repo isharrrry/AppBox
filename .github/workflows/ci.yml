@@ -68,7 +68,7 @@ jobs:
 
       - name: Verify wheel and CLI
         working-directory: 40-build/10-apphub
-        run: python tools/verify_release.py
+        run: python tools/verify_release.py --require-bundles
 
       - name: Check documentation links
         run: python 30-design/checks/check_doc_links.py

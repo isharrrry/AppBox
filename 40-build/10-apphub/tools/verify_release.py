@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -180,6 +182,99 @@ def _run(cmd: list[str], *, env: dict, cwd: Path, timeout: float = 60.0) -> subp
     return proc
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_checksums(raw: bytes) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        digest, _, name = line.partition("  ")
+        if digest and name:
+            result[name.strip()] = digest.strip()
+    return result
+
+
+def _check_dist_bundles(wheel: Path, *, required: bool) -> dict | None:
+    """检查 build_release 生成的 Windows/Linux 平台发行包；CI 用 --require-bundles 强制校验。"""
+    if not wheel.name.startswith("apphub_core-"):
+        if required:
+            raise SystemExit(f"--require-bundles 只支持规范命名的 apphub_core wheel：{wheel.name}")
+        return None
+    version = wheel.name.split("-")[1]
+    dist_dir = wheel.parent
+    win_zip = dist_dir / f"apphub-{version}-windows.zip"
+    linux_tgz = dist_dir / f"apphub-{version}-linux.tar.gz"
+    if not win_zip.is_file() or not linux_tgz.is_file():
+        if required:
+            raise SystemExit(f"缺少平台发行包：{win_zip.name} 与 {linux_tgz.name} 必须同时存在")
+        return None
+
+    wheel_bytes = wheel.read_bytes()
+    plugins_dir = dist_dir / "plugins"
+    plugin_files = sorted(plugins_dir.glob("apphub-*.zip")) if plugins_dir.is_dir() else []
+    if not plugin_files:
+        raise SystemExit("dist/plugins 缺少官方插件 zip，无法核对平台发行包")
+    expected_hashes = {wheel.name: _sha256(wheel_bytes)}
+    expected_hashes.update({f"plugins/{item.name}": _sha256(item.read_bytes()) for item in plugin_files})
+    expected_entries = [wheel.name, *(f"plugins/{item.name}" for item in plugin_files)]
+
+    win_top = f"apphub-{version}-windows/"
+    with zipfile.ZipFile(win_zip) as archive:
+        names = set(archive.namelist())
+        required_files = [
+            "install.bat",
+            "start.bat",
+            "README.md",
+            "README.en.md",
+            "SHA256SUMS.txt",
+            *expected_entries,
+        ]
+        missing = [name for name in required_files if f"{win_top}{name}" not in names]
+        if missing:
+            raise SystemExit(f"{win_zip.name} 缺少条目：{missing}")
+        checksums = _read_checksums(archive.read(f"{win_top}SHA256SUMS.txt"))
+        for name, digest in expected_hashes.items():
+            if checksums.get(name) != digest:
+                raise SystemExit(f"{win_zip.name} 的 SHA256SUMS 与 {name} 不一致")
+        for script in ("install.bat", "start.bat"):
+            body = archive.read(f"{win_top}{script}").decode("utf-8", errors="replace")
+            if wheel.name not in body and script == "install.bat":
+                raise SystemExit(f"{win_zip.name} 的 {script} 未引用 {wheel.name}")
+
+    linux_top = f"apphub-{version}-linux/"
+    with tarfile.open(linux_tgz, "r:gz") as archive:
+        members = {member.name: member for member in archive.getmembers()}
+        required_files = [
+            "install.sh",
+            "start.sh",
+            "README.md",
+            "README.en.md",
+            "SHA256SUMS.txt",
+            *expected_entries,
+        ]
+        missing = [name for name in required_files if f"{linux_top}{name}" not in members]
+        if missing:
+            raise SystemExit(f"{linux_tgz.name} 缺少条目：{missing}")
+        for script in ("install.sh", "start.sh"):
+            mode = members[f"{linux_top}{script}"].mode
+            if not (mode & 0o111):
+                raise SystemExit(f"{linux_tgz.name} 的 {script} 缺少可执行位")
+        checksum_member = members[f"{linux_top}SHA256SUMS.txt"]
+        handle = archive.extractfile(checksum_member)
+        checksums = _read_checksums(handle.read() if handle else b"")
+        for name, digest in expected_hashes.items():
+            if checksums.get(name) != digest:
+                raise SystemExit(f"{linux_tgz.name} 的 SHA256SUMS 与 {name} 不一致")
+
+    return {
+        "windows": {"path": str(win_zip), "size": win_zip.stat().st_size, "plugins": len(plugin_files)},
+        "linux": {"path": str(linux_tgz), "size": linux_tgz.stat().st_size, "plugins": len(plugin_files)},
+    }
+
+
 def verify(wheel: Path) -> dict:
     content = _check_contents(wheel)
     dep_paths = [p for p in sys.path if p and Path(p).is_dir() and "site-packages" in p]
@@ -315,9 +410,17 @@ def verify(wheel: Path) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="验证 apphub wheel 发布包")
     parser.add_argument("--wheel", default="", help="指定 wheel 路径（缺省自动查找 dist/.tmp/80-derived）")
+    parser.add_argument(
+        "--require-bundles",
+        action="store_true",
+        help="要求同目录存在 Windows/Linux 平台发行包并校验其内容与校验和",
+    )
     args = parser.parse_args(argv)
     wheel = _find_wheel(args.wheel or None)
     summary = verify(wheel)
+    bundles = _check_dist_bundles(wheel, required=bool(args.require_bundles))
+    if bundles:
+        summary["bundles"] = bundles
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
