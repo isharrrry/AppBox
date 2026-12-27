@@ -48,10 +48,12 @@ import {
   addDingTalkSources,
   cancelDingTalkLogin,
   deleteDingTalkAccount,
+  dingTalkSpaceTypeLabel,
   getDingTalkAccounts,
   getDingTalkFolders,
   getDingTalkLogin,
   getDingTalkSpaces,
+  isWikiSpaceType,
   startDingTalkLogin,
   updateDingTalkSettings,
 } from './api/dingtalk'
@@ -133,6 +135,7 @@ interface RepoSourceForm {
   write_token_mask: string
   auth_id?: string
   space_id?: string
+  space_type?: string
   space_name?: string
   root_folder_id?: string
   folder_id?: string
@@ -176,6 +179,7 @@ function applyRepoSettings(next: RepositorySettings): void {
     write_token_mask: writeTokenMask(source),
     auth_id: source.auth_id || '',
     space_id: source.space_id || '',
+    space_type: source.space_type || '',
     space_name: source.space_name || '',
     root_folder_id: source.root_folder_id || '',
     folder_id: source.folder_id || '',
@@ -408,6 +412,7 @@ async function onSaveRepo(): Promise<void> {
         is_public?: boolean
         auth_id?: string
         space_id?: string
+        space_type?: string
         space_name?: string
         root_folder_id?: string
         folder_id?: string
@@ -426,6 +431,7 @@ async function onSaveRepo(): Promise<void> {
       if (isDingtalk) {
         item.auth_id = row.auth_id || ''
         item.space_id = row.space_id || ''
+        item.space_type = row.space_type || ''
         item.space_name = row.space_name || ''
         item.root_folder_id = row.root_folder_id || ''
         item.folder_id = row.folder_id || ''
@@ -827,18 +833,28 @@ const dtBrowserCurrentPath = computed(() => {
 
 async function loadBrowserFolders(folderId: string): Promise<void> {
   const account = dtSpaceAccount.value
-  if (!account || !folderId) {
+  const space = dtSpaces.value.find((item) => item.space_id === dtBrowserSpaceId.value)
+  if (!account || !space) {
+    dtBrowserFolders.value = []
+    return
+  }
+  // 钉盘空间必须有根目录 ID；知识库根节点的 rootFolderId 可能为空，
+  // 空 folder_id 表示「库根目录」，仍应请求后端列出根节点。
+  if (!folderId && !isWikiSpaceType(space.space_type)) {
     dtBrowserFolders.value = []
     return
   }
   const seq = ++dtBrowserSeq
-  const spaceId = dtBrowserSpaceId.value
+  const spaceId = space.space_id
   const accountId = account.id
   dtBrowserLoading.value = true
   dtBrowserError.value = ''
   dtBrowserTruncated.value = false
   try {
-    const res = await getDingTalkFolders(account.id, folderId)
+    const res = await getDingTalkFolders(account.id, folderId, {
+      spaceId: space.space_id,
+      spaceType: space.space_type,
+    })
     if (seq !== dtBrowserSeq || dtBrowserSpaceId.value !== spaceId || dtSpaceAccount.value?.id !== accountId) return
     dtBrowserFolders.value = Array.isArray(res?.folders) ? res.folders : []
     dtBrowserTruncated.value = Boolean(res?.truncated)
@@ -1644,7 +1660,7 @@ onDeactivated(() => {
                   <span class="field-label">钉盘目录</span>
                   <div class="repo-dingtalk-dir">
                     <Icon name="folder" :size="13" />
-                    <span>{{ row.space_name || '钉盘空间' }}{{ row.folder_path ? ` / ${row.folder_path}` : '' }}</span>
+                    <span>{{ dingTalkSpaceTypeLabel(row.space_type) }} · {{ row.space_name || '钉盘空间' }}{{ row.folder_path ? ` / ${row.folder_path}` : '' }}</span>
                   </div>
                   <span class="field-hint">授权：{{ dingTalkAccountName(row.auth_id) }} · 目录与授权在「钉钉授权」里管理</span>
                 </div>
@@ -2412,14 +2428,14 @@ onDeactivated(() => {
 
     <!-- 基于授权选择钉盘空间/子目录加入仓库源 -->
     <div v-if="dtSpaceOpen" class="modal-mask" @click.self="closeSpacePicker">
-      <div class="modal dt-space-modal" role="dialog" aria-modal="true" aria-label="选择钉盘空间加入仓库">
+      <div class="modal dt-space-modal" role="dialog" aria-modal="true" aria-label="选择钉盘空间或知识库加入仓库">
         <div class="modal-head">
           <Icon name="folder" :size="18" />
           <div>
-            <h3>选择钉盘空间加入仓库</h3>
+            <h3>选择钉盘空间 / 知识库加入仓库</h3>
             <div class="modal-note">
               {{ dtSpaceAccount?.display_name || '钉钉账号' }} · {{ dtSpaceAccount?.corp_name || '' }}；
-              勾选要加入仓库源的空间，也可进入子目录只添加某个目录
+              勾选要加入仓库源的空间或知识库，也可进入子目录只添加某个目录
             </div>
           </div>
           <button
@@ -2437,11 +2453,11 @@ onDeactivated(() => {
           <Icon name="alert" :size="14" />{{ dtSpacesError }}
         </div>
         <div v-if="dtSpacesLoading" class="dim dt-spaces-loading">
-          正在读取该授权的钉盘空间并探测访问权限…
+          正在读取该授权的钉盘空间 / 知识库并探测访问权限…
         </div>
         <div v-else-if="!dtSpaces.length" class="empty dt-spaces-empty">
-          <div class="empty-title">该授权下没有可见的钉盘空间</div>
-          请确认账号已在相应企业/钉盘空间中，或重新授权。
+          <div class="empty-title">该授权下没有可见的钉盘空间或知识库</div>
+          请确认账号已在相应企业/钉盘空间或知识库中，或重新授权。
         </div>
         <div v-else class="dt-space-list">
           <div
@@ -2465,7 +2481,7 @@ onDeactivated(() => {
               </label>
               <StatusPill
                 :tone="space.readable ? 'normal' : 'fault'"
-                :text="space.readable ? (space.space_type === 'mySpace' ? '我的文件' : '企业空间') : '无权访问'"
+                :text="space.readable ? dingTalkSpaceTypeLabel(space.space_type) : '无权访问'"
               />
               <span v-if="space.root_source_id" class="dt-space-tag">已在仓库源中</span>
               <span v-else-if="(space.source_count || 0) > 0" class="dt-space-tag">
@@ -2494,7 +2510,7 @@ onDeactivated(() => {
             </div>
             <div v-if="dtBrowserSpaceId === space.space_id" class="dt-folder-browser">
               <div class="dt-folder-crumbs">
-                <template v-for="(crumb, crumbIndex) in dtBrowserStack" :key="crumb.folder_id">
+                <template v-for="(crumb, crumbIndex) in dtBrowserStack" :key="`${crumbIndex}-${crumb.folder_id}`">
                   <button
                     class="btn btn-text dt-folder-crumb"
                     type="button"

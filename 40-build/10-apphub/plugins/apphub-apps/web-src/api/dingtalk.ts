@@ -45,12 +45,32 @@ export interface DingTalkLoginSession {
 export interface DingTalkSpace {
   space_id: string
   space_name: string
-  space_type: 'mySpace' | 'orgSpace' | string
+  space_type: 'mySpace' | 'orgSpace' | 'myWikiSpace' | 'orgWikiSpace' | string
   root_folder_id: string
   readable: boolean
   error: string
   source_count?: number
   root_source_id?: string
+}
+
+/** 知识库空间与钉盘空间共用同一套仓库源，但节点读写接口不同。 */
+export function isWikiSpaceType(spaceType?: string): boolean {
+  return spaceType === 'orgWikiSpace' || spaceType === 'myWikiSpace'
+}
+
+export function dingTalkSpaceTypeLabel(spaceType?: string): string {
+  switch (spaceType) {
+    case 'myWikiSpace':
+      return '我的文档'
+    case 'orgWikiSpace':
+      return '知识库'
+    case 'mySpace':
+      return '我的文件'
+    case 'orgSpace':
+      return '企业空间'
+    default:
+      return '钉盘空间'
+  }
 }
 
 export interface DingTalkSpacesResult {
@@ -67,8 +87,17 @@ export interface DingTalkFolder {
 export interface DingTalkFoldersResult {
   account_id: string
   folder_id: string
+  space_id?: string
+  space_type?: string
   folders: DingTalkFolder[]
   truncated: boolean
+}
+
+export interface DingTalkFolderQuery {
+  /** 知识库必须传 workspaceId；钉盘可省略。 */
+  spaceId?: string
+  /** mySpace / orgSpace / myWikiSpace / orgWikiSpace。 */
+  spaceType?: string
 }
 
 export interface DingTalkAddSourceItem {
@@ -125,10 +154,19 @@ export const getDingTalkSpaces = (accountId: string) =>
     `/api/repositories/dingtalk/accounts/${enc(accountId)}/spaces`,
   )
 
-export const getDingTalkFolders = (accountId: string, folderId: string) =>
-  request<DingTalkFoldersResult>(
-    `/api/repositories/dingtalk/accounts/${enc(accountId)}/folders?folder_id=${enc(folderId)}`,
+export const getDingTalkFolders = (
+  accountId: string,
+  folderId: string,
+  options: DingTalkFolderQuery = {},
+) => {
+  const params = new URLSearchParams()
+  params.set('folder_id', folderId)
+  if (options.spaceId) params.set('space_id', options.spaceId)
+  if (options.spaceType) params.set('space_type', options.spaceType)
+  return request<DingTalkFoldersResult>(
+    `/api/repositories/dingtalk/accounts/${enc(accountId)}/folders?${params.toString()}`,
   )
+}
 
 export const addDingTalkSources = (
   accountId: string,

@@ -25,17 +25,21 @@ import {
 } from '../web-src/api/dingtalk'
 import AppsSettings from '../web-src/AppsSettings.vue'
 
-vi.mock('../web-src/api/dingtalk', () => ({
-  getDingTalkAccounts: vi.fn(),
-  updateDingTalkSettings: vi.fn(),
-  startDingTalkLogin: vi.fn(),
-  getDingTalkLogin: vi.fn(),
-  cancelDingTalkLogin: vi.fn(),
-  getDingTalkSpaces: vi.fn(),
-  getDingTalkFolders: vi.fn(),
-  addDingTalkSources: vi.fn(),
-  deleteDingTalkAccount: vi.fn(),
-}))
+vi.mock('../web-src/api/dingtalk', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../web-src/api/dingtalk')>()
+  return {
+    ...actual,
+    getDingTalkAccounts: vi.fn(),
+    updateDingTalkSettings: vi.fn(),
+    startDingTalkLogin: vi.fn(),
+    getDingTalkLogin: vi.fn(),
+    cancelDingTalkLogin: vi.fn(),
+    getDingTalkSpaces: vi.fn(),
+    getDingTalkFolders: vi.fn(),
+    addDingTalkSources: vi.fn(),
+    deleteDingTalkAccount: vi.fn(),
+  }
+})
 
 vi.mock('../web-src/api/repositories', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../web-src/api/repositories')>()
@@ -563,11 +567,17 @@ describe('应用和仓库：钉钉授权与钉盘空间仓库', () => {
     const first = wrapper.findAll('.dt-space-item')[0]
     await first.find('.dt-space-browse').trigger('click')
     await flushPromises()
-    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', 'root-1')
+    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', 'root-1', {
+      spaceId: 's1',
+      spaceType: 'orgSpace',
+    })
     expect(wrapper.find('.dt-folder-row').text()).toContain('示例应用目录')
     await wrapper.find('.dt-folder-enter').trigger('click')
     await flushPromises()
-    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', 'sub-1')
+    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', 'sub-1', {
+      spaceId: 's1',
+      spaceType: 'orgSpace',
+    })
     await wrapper.find('.dt-folder-pick-current').trigger('click')
     await flushPromises()
     expect(wrapper.find('.dt-space-picked').text()).toContain('示例应用目录')
@@ -610,6 +620,86 @@ describe('应用和仓库：钉钉授权与钉盘空间仓库', () => {
     wrapper.unmount()
   })
 
+  it('展示知识库空间并从库根浏览子目录后添加', async () => {
+    const wikiSpaces: DingTalkSpace[] = [
+      {
+        space_id: 'ws-1',
+        space_name: '示例知识库',
+        space_type: 'orgWikiSpace',
+        root_folder_id: '',
+        readable: true,
+        error: '',
+        source_count: 0,
+        root_source_id: '',
+      },
+    ]
+    vi.mocked(getDingTalkSpaces).mockResolvedValue({
+      account_id: 'dd-1',
+      spaces: wikiSpaces,
+      warnings: [],
+    })
+    vi.mocked(getDingTalkFolders)
+      .mockResolvedValueOnce({
+        account_id: 'dd-1',
+        folder_id: '',
+        space_id: 'ws-1',
+        space_type: 'orgWikiSpace',
+        folders: [{ folder_id: 'wiki-dir', name: '项目管理' }],
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        account_id: 'dd-1',
+        folder_id: 'wiki-dir',
+        space_id: 'ws-1',
+        space_type: 'orgWikiSpace',
+        folders: [],
+        truncated: false,
+      })
+    vi.mocked(addDingTalkSources).mockResolvedValue({
+      added: [{ id: 'src-wiki' }],
+      duplicates: [],
+      settings: { unlocked: true, sources: [] },
+    })
+    vi.mocked(getRepositorySettings).mockResolvedValue(makeRepo({ unlocked: true }))
+    const wrapper = await mountSettings()
+    await openDingTalkTab(wrapper)
+    await wrapper.find('.dt-select-spaces').trigger('click')
+    await flushPromises()
+    const item = wrapper.find('.dt-space-item')
+    expect(item.text()).toContain('示例知识库')
+    expect(item.text()).toContain('知识库')
+    await item.find('.dt-space-browse').trigger('click')
+    await flushPromises()
+    // 知识库根节点没有 rootFolderId：空 folder_id 仍要请求后端列库根。
+    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', '', {
+      spaceId: 'ws-1',
+      spaceType: 'orgWikiSpace',
+    })
+    expect(wrapper.find('.dt-folder-row').text()).toContain('项目管理')
+    await wrapper.find('.dt-folder-enter').trigger('click')
+    await flushPromises()
+    expect(getDingTalkFolders).toHaveBeenCalledWith('dd-1', 'wiki-dir', {
+      spaceId: 'ws-1',
+      spaceType: 'orgWikiSpace',
+    })
+    await wrapper.find('.dt-folder-pick-current').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.dt-space-picked').text()).toContain('项目管理')
+    await wrapper.find('.dt-space-add').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(addDingTalkSources).toHaveBeenCalledWith('dd-1', [
+      {
+        space_id: 'ws-1',
+        folder_id: 'wiki-dir',
+        folder_path: '项目管理',
+        folder_name: '项目管理',
+        scan_depth: 3,
+      },
+    ])
+    wrapper.unmount()
+  })
+
   it('删除授权：后端提示被仓库源引用时展示错误；无引用时删除成功', async () => {
     vi.mocked(deleteDingTalkAccount).mockRejectedValueOnce(
       new Error('该钉钉授权仍被 2 个仓库源引用，请先删除关联仓库源'),
@@ -638,6 +728,7 @@ describe('应用和仓库：钉钉授权与钉盘空间仓库', () => {
       is_public: false,
       auth_id: 'dd-1',
       space_id: 's1',
+      space_type: 'orgSpace',
       space_name: '示例软件空间',
       root_folder_id: 'root-1',
       folder_id: 'root-1',
@@ -684,6 +775,7 @@ describe('应用和仓库：钉钉授权与钉盘空间仓库', () => {
       is_public: false,
       auth_id: 'dd-1',
       space_id: 's1',
+      space_type: 'orgSpace',
       space_name: '示例软件空间',
       root_folder_id: 'root-1',
       folder_id: 'root-1',

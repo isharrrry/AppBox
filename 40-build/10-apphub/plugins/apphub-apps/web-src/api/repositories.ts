@@ -31,6 +31,7 @@ export interface RepositorySource {
   /** 钉盘源：绑定的钉钉授权与空间/目录。 */
   auth_id?: string
   space_id?: string
+  space_type?: string
   space_name?: string
   root_folder_id?: string
   folder_id?: string
@@ -70,6 +71,7 @@ export interface RepositorySettingsUpdate {
     is_public?: boolean
     auth_id?: string
     space_id?: string
+    space_type?: string
     space_name?: string
     root_folder_id?: string
     folder_id?: string
@@ -92,6 +94,7 @@ export interface RepositorySourceStatus {
   entry_count: number
   auth_id?: string
   space_id?: string
+  space_type?: string
   space_name?: string
   folder_id?: string
   folder_path?: string
