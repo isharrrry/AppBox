@@ -385,6 +385,8 @@ def test_settings_and_dws_path_validation(tmp_path):
     assert info.value.code == CODE_CONFIG_INVALID
     fake_bin = tmp_path / "dws"
     fake_bin.write_text("fake", encoding="utf-8")
+    if sys.platform != "win32":
+        fake_bin.chmod(0o755)
     updated = service.update_settings({"dws_path": str(fake_bin)})
     assert updated["dws_path"] == str(fake_bin)
 

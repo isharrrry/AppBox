@@ -42,6 +42,10 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TITLE_LEN = 120
 # 落盘文件名的长度上限。存与读都用它，见 `_safe_filename` 的说明。
 MAX_STORED_NAME = 120
+# 落盘文件名的 UTF-8 字节上限（含 9 位随机前缀）。Linux 单个文件名上限 255 字节，
+# 中文一字 3 字节；只按字符数截断会触发 OSError: File name too long。
+# 留出余量，Windows/macOS 的文件名限制更宽松，不受影响。
+MAX_STORED_NAME_BYTES = 240
 # 列表摘要长度：够看清一篇笔记是讲什么的，又不会让列表接口回几百 KB。
 EXCERPT_LEN = 120
 # 取摘要时只读正文开头这么多字节：笔记可能有几百 KB，列表不该把它们全读进内存。
@@ -63,15 +67,32 @@ def _now() -> float:
     return time.time()
 
 
-def _safe_filename(raw: str, *, fallback: str = "file", cap: int = MAX_STORED_NAME) -> str:
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数截断，且不把多字节字符切开。"""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    # errors="ignore" 只丢掉被截断的那半个字符，保证落盘名仍是合法 UTF-8。
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _safe_filename(
+    raw: str,
+    *,
+    fallback: str = "file",
+    cap: int = MAX_STORED_NAME,
+    max_bytes: int | None = MAX_STORED_NAME_BYTES,
+) -> str:
     """把上传时的文件名压成一个**单层**安全文件名。
 
     只取 basename、去掉各平台非法字符与控制字符；中文保留（用户会贴中文名）。
     不以 `.` 开头，避免落成 `.htaccess` 这类隐藏/特殊文件。
 
-    `cap` 是**最终落盘名**的长度上限（含调用方加的前缀）。读回、删除时都会
-    再调一次本函数，两边的上限必须是同一个数——否则「存的时候 129 字符、
-    读的时候被截成 120」就永远找不到那个附件了。
+    `cap` / `max_bytes` 是**最终落盘名**的字符数与 UTF-8 字节数上限（含调用方
+    加的前缀）。读回、删除时都会再调一次本函数，两边的上限必须是同一个数——
+    否则「存的时候 129 字符、读的时候被截成 120」就永远找不到那个附件了。
     """
     base = Path(str(raw or "").replace("\\", "/")).name
     base = _BAD_NAME_CHARS.sub("_", base).strip().strip(".")
@@ -83,6 +104,18 @@ def _safe_filename(raw: str, *, fallback: str = "file", cap: int = MAX_STORED_NA
             base = stem[: cap - len(ext) - 1] + dot + ext
         else:
             base = base[:cap]
+    if max_bytes is not None and len(base.encode("utf-8")) > max_bytes:
+        stem, dot, ext = base.rpartition(".")
+        if dot and len(ext) <= 16:
+            suffix = f".{ext}"
+            budget = max_bytes - len(suffix.encode("utf-8"))
+            base = (
+                _truncate_utf8(stem, budget) + suffix
+                if budget > 0
+                else _truncate_utf8(base, max_bytes)
+            )
+        else:
+            base = _truncate_utf8(base, max_bytes)
     return base
 
 
@@ -252,9 +285,13 @@ class NotesStore:
             directory = self._note_dir(note_id)
             files = directory / FILES_DIR
             files.mkdir(exist_ok=True)
-            safe = _safe_filename(filename, cap=MAX_STORED_NAME - 9)
+            safe = _safe_filename(
+                filename,
+                cap=MAX_STORED_NAME - 9,
+                max_bytes=MAX_STORED_NAME_BYTES - 9,
+            )
             # 加随机前缀：同名文件贴两次不能互相覆盖，否则第一篇笔记里的图会变成第二张。
-            # 前缀 8 位 + 连字符 1 位，所以净化名只能占 `MAX_STORED_NAME - 9`：
+            # 前缀 8 位 + 连字符 1 位，所以净化名的字符数和字节数都要扣除这 9 位：
             # 总长超过上限的话，读回时会被再截一次、名字对不上，
             # 结果是「传得上去、读不回来、删不掉」。
             stored = f"{uuid.uuid4().hex[:8]}-{safe}"

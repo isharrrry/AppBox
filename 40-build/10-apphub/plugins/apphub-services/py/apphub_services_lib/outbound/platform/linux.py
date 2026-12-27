@@ -155,6 +155,16 @@ class UnixProcessControl:
     def is_alive(self, pid: int) -> bool:
         if pid <= 0:
             return False
+        # Linux 上已退出但父进程尚未回收的进程是僵尸（state=Z / X）：
+        # `kill(pid, 0)` 对僵尸仍会成功；若把它判活，停止流程会一直等不到退出，
+        # 认领来的进程也会「停不掉」。先看 /proc 状态，没有 /proc 的环境再回退。
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as handle:
+                state = handle.read().rsplit(")", 1)[1].split()[0]
+            if state in ("Z", "X"):
+                return False
+        except (OSError, IndexError):
+            pass
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -233,6 +243,9 @@ class UnixProcessControl:
             try:
                 with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as handle:
                     rest = handle.read().rsplit(")", 1)[1].split()
+                # 僵尸进程已经退出，只是还挂在进程表里；当成「树还活着」会无限等待。
+                if rest[0] in ("Z", "X"):
+                    continue
                 parents[int(name)] = int(rest[1])
             except (OSError, ValueError, IndexError):
                 continue

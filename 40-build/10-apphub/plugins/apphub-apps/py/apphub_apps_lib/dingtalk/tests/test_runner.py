@@ -20,6 +20,14 @@ from apphub_apps_lib.dingtalk.runner import (
 )
 
 
+def _write_fake_binary(path: Path, data: bytes = b"fake") -> Path:
+    """写一个假可执行文件；POSIX 必须带执行位，否则 resolver 会（正确地）拒绝它。"""
+    path.write_bytes(data)
+    if os.name != "nt":
+        path.chmod(0o755)
+    return path
+
+
 def test_isolated_env_never_points_to_system_dws(tmp_path, monkeypatch):
     monkeypatch.setenv("DWS_ACCESS_TOKEN", "should-not-leak")
     monkeypatch.setenv("DWS_TOKEN", "also-should-not-leak")
@@ -68,8 +76,7 @@ def test_ansi_color_codes_do_not_pollute_url_or_json():
 
 
 def test_posix_non_executable_dws_and_explicit_path_do_not_fall_back(tmp_path, monkeypatch):
-    binary = tmp_path / ("dws.exe" if os.name == "nt" else "dws")
-    binary.write_text("fake", encoding="utf-8")
+    binary = _write_fake_binary(tmp_path / ("dws.exe" if os.name == "nt" else "dws"))
     monkeypatch.setattr(runner_mod, "get_env", lambda key, default="": str(binary) if key == "DWS_BIN" else default)
 
     # 显式路径无效时只能返回未找到，不能静默回退到 DWS_BIN。
@@ -87,18 +94,24 @@ def test_posix_non_executable_dws_and_explicit_path_do_not_fall_back(tmp_path, m
 
 
 def test_resolve_explicit_executable_and_wrapper_vendor(tmp_path):
-    binary = tmp_path / ("dws.exe" if os.name == "nt" else "dws")
-    binary.write_text("fake", encoding="utf-8")
+    binary = _write_fake_binary(tmp_path / ("dws.exe" if os.name == "nt" else "dws"))
     command = resolve_dws_command(str(binary))
     assert command is not None
     assert command.argv_prefix == (str(binary.resolve()),)
 
     wrapper_dir = tmp_path / "cli-connector-packages"
     (wrapper_dir / "node_modules" / "dingtalk-workspace-cli" / "vendor").mkdir(parents=True)
-    vendor = wrapper_dir / "node_modules" / "dingtalk-workspace-cli" / "vendor" / "dws.exe"
-    vendor.write_bytes(b"fake")
-    wrapper = wrapper_dir / "dws.cmd"
+    vendor = _write_fake_binary(
+        wrapper_dir
+        / "node_modules"
+        / "dingtalk-workspace-cli"
+        / "vendor"
+        / ("dws.exe" if os.name == "nt" else "dws")
+    )
+    wrapper = wrapper_dir / ("dws.cmd" if os.name == "nt" else "dws")
     wrapper.write_text("@echo off", encoding="utf-8")
+    if os.name != "nt":
+        wrapper.chmod(0o755)
     resolved = resolve_dws_command(str(wrapper))
     assert resolved is not None
     assert resolved.argv_prefix == (str(vendor.resolve()),)
@@ -265,8 +278,7 @@ def test_kill_process_tree_escalates_sigkill_for_surviving_group(monkeypatch):
 
 
 def test_run_json_passes_isolated_env_and_maps_auth_error(tmp_path, monkeypatch):
-    binary = tmp_path / "dws"
-    binary.write_text("fake", encoding="utf-8")
+    binary = _write_fake_binary(tmp_path / "dws")
     runner = DwsRunner(str(binary))
     captured: dict = {}
 
@@ -290,8 +302,7 @@ def test_run_json_passes_isolated_env_and_maps_auth_error(tmp_path, monkeypatch)
 
 
 def test_run_json_timeout_maps_to_app_error(tmp_path, monkeypatch):
-    binary = tmp_path / "dws"
-    binary.write_text("fake", encoding="utf-8")
+    binary = _write_fake_binary(tmp_path / "dws")
     runner = DwsRunner(str(binary))
 
     def fake_run(argv, **kwargs):
@@ -306,8 +317,7 @@ def test_run_json_timeout_maps_to_app_error(tmp_path, monkeypatch):
 def test_run_json_explicitly_decodes_dws_output_as_utf8(tmp_path, monkeypatch):
     """Windows 默认 GBK 会把 dws 的 UTF-8 中文解码成乱码，必须显式指定 utf-8。"""
 
-    binary = tmp_path / "dws"
-    binary.write_text("fake", encoding="utf-8")
+    binary = _write_fake_binary(tmp_path / "dws")
     runner = DwsRunner(str(binary))
     captured: dict = {}
 

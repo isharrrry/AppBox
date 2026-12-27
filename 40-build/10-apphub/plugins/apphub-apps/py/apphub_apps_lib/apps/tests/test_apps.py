@@ -313,7 +313,7 @@ def test_activate_version_and_patch_app(tmp_path):
 
 def test_open_install_and_package_directories(tmp_path, monkeypatch):
     service, _, _ = make_service(tmp_path)
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr("apphub_apps_lib.apps.usecase._is_windows", lambda: True)
     source_dir = tmp_path / "DemoPkg"
     source_dir.mkdir()
     (source_dir / "Demo.exe").write_bytes(b"exe")

@@ -51,6 +51,12 @@ def _is_posix() -> bool:
     return os.name != "nt"
 
 
+def _is_windows() -> bool:
+    # 单独抽一个判断，测试里可以只替换平台分支而不改全局 os.name（改 os.name 会让
+    # pathlib.Path 在 POSIX 上误选 WindowsPath，反而把 Linux 测试环境弄坏）。
+    return os.name == "nt"
+
+
 def _ci_get(mapping: Any, *names: str, default: Any = "") -> Any:
     if not isinstance(mapping, dict):
         return default
@@ -961,7 +967,7 @@ class AppService:
             except OSError:
                 chosen = None
         try:
-            if os.name == "nt":
+            if _is_windows():
                 argv = (
                     ["explorer", f"/select,{chosen}"]
                     if chosen is not None
@@ -1158,9 +1164,9 @@ class AppService:
     @staticmethod
     def _open_with_desktop(target: Path) -> None:
         try:
-            if os.name == "nt" and hasattr(os, "startfile"):
+            if _is_windows() and hasattr(os, "startfile"):
                 os.startfile(str(target))  # type: ignore[attr-defined]
-            elif os.name == "nt":
+            elif _is_windows():
                 subprocess.Popen(["explorer", str(target)])
             else:
                 subprocess.Popen(["xdg-open", str(target)])

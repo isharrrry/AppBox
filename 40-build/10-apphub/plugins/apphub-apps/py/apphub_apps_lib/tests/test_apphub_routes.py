@@ -121,7 +121,7 @@ def test_apps_routes_import_list_patch_activate_open(tmp_path, monkeypatch):
     assert launched and launched[0][0][0].endswith("Demo.exe")
 
     folder_launches: list = []
-    monkeypatch.setattr("os.name", "nt")
+    monkeypatch.setattr("apphub_apps_lib.apps.usecase._is_windows", lambda: True)
     monkeypatch.setattr(
         "subprocess.Popen",
         lambda argv, cwd=None, **kwargs: folder_launches.append(list(argv)),
