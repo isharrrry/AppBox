@@ -70,6 +70,40 @@ jobs:
         working-directory: 40-build/10-apphub
         run: python tools/verify_release.py --require-bundles
 
+      - name: Smoke-test Linux release bundle
+        working-directory: 40-build/10-apphub
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf dist/apphub-*-linux.tar.gz -C "$tmp"
+          bundle="$(find "$tmp" -maxdepth 1 -type d -name 'apphub-*-linux' | head -n 1)"
+          cd "$bundle"
+          ./install.sh
+          ./.venv/bin/python - <<'PY'
+          import json
+          import subprocess
+
+          payload = json.loads(
+              subprocess.check_output(
+                  [".venv/bin/apphub", "--home", "hub", "plugin", "list", "--json"],
+                  text=True,
+              )
+          )
+          ids = {item["id"] for item in payload["plugins"]}
+          expected = {
+              "apphub-apps",
+              "apphub-events",
+              "apphub-notes",
+              "apphub-resource",
+              "apphub-services",
+              "apphub-theme",
+          }
+          assert payload["profile"] == "standard", payload
+          assert ids == expected, ids
+          print("Linux bundle install OK:", sorted(ids))
+          PY
+
       - name: Check documentation links
         run: python 30-design/checks/check_doc_links.py
 
