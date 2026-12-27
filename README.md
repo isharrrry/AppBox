@@ -1,5 +1,7 @@
 # apphub · 通用插件化应用与服务编排控制台
 
+> 仓库：[Gitee](https://gitee.com/the50w/appbox) · [GitHub](https://github.com/isharrrry/apphub) ｜ 发行包：[Releases](https://github.com/isharrrry/apphub/releases)
+
 ![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![Node](https://img.shields.io/badge/Node-22-339933?logo=node.js&logoColor=white)
