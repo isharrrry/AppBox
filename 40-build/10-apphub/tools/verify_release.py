@@ -4,6 +4,7 @@
 用法（在 app 工程根）：
     python tools/verify_release.py
     python tools/verify_release.py --wheel dist/apphub_core-0.1.0-py3-none-any.whl
+    python tools/verify_release.py --require-bundles
 
 脚本只创建临时目录/临时 venv，结束后自清理；不访问外网（依赖通过 PYTHONPATH 复用当前环境）。
 """
