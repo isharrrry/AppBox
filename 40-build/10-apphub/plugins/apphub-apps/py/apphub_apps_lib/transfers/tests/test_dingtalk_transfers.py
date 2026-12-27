@@ -69,7 +69,15 @@ class FakeDingTalk:
     def inspect_node(self, account_id: str, node_id: str) -> dict:
         return {"fileId": node_id, "name": "示例软件空间", "type": "FOLDER", "spaceId": "s1"}
 
-    def collect_source_items(self, account_id: str, folder_id: str, *, depth: int = 3) -> dict:
+    def collect_source_items(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        depth: int = 3,
+        space_type: str = "",
+        space_id: str = "",
+    ) -> dict:
         return {
             "items": [
                 {

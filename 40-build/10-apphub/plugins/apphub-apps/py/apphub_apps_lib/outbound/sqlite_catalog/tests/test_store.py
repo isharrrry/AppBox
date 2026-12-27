@@ -92,9 +92,19 @@ def test_existing_db_gets_dingtalk_source_columns(tmp_path):
     conn.close()
     store = SqliteStore(path)
     cols = {row["name"] for row in store.query("PRAGMA table_info(sources)")}
-    assert {"auth_id", "space_id", "space_name", "root_folder_id", "folder_id", "folder_path", "scan_depth"} <= cols
+    assert {
+        "auth_id",
+        "space_id",
+        "space_type",
+        "space_name",
+        "root_folder_id",
+        "folder_id",
+        "folder_path",
+        "scan_depth",
+    } <= cols
     row = store.query_one("SELECT * FROM sources WHERE id = 'old'")
     assert row["auth_id"] == ""
     assert row["space_id"] == ""
+    assert row["space_type"] == ""
     assert row["scan_depth"] == 3
     store.close()

@@ -301,3 +301,30 @@ def test_run_json_timeout_maps_to_app_error(tmp_path, monkeypatch):
     with pytest.raises(AppError) as info:
         runner.run_json(["auth", "status"], env=runner.isolated_env(tmp_path / "acc"), timeout=1)
     assert "超时" in info.value.message
+
+
+def test_run_json_explicitly_decodes_dws_output_as_utf8(tmp_path, monkeypatch):
+    """Windows 默认 GBK 会把 dws 的 UTF-8 中文解码成乱码，必须显式指定 utf-8。"""
+
+    binary = tmp_path / "dws"
+    binary.write_text("fake", encoding="utf-8")
+    runner = DwsRunner(str(binary))
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout='{"ok": true, "data": {"name": "示例知识库"}}',
+            stderr="",
+        )
+
+    monkeypatch.setattr("apphub_apps_lib.dingtalk.runner.subprocess.run", fake_run)
+    payload = runner.run_json(
+        ["wiki", "space", "list", "--type", "orgWikiSpace"],
+        env=runner.isolated_env(tmp_path / "acc"),
+    )
+    assert payload["data"]["name"] == "示例知识库"
+    assert captured.get("encoding") == "utf-8"
+    assert captured.get("text") is True

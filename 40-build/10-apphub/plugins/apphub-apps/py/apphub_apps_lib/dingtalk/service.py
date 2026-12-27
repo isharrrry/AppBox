@@ -38,6 +38,7 @@ from .runner import (
     kill_process_tree,
     resolve_dws_command,
 )
+from .space import is_wiki_space_type, normalize_space_type
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _STATUS_CACHE_TTL = 15.0
@@ -104,6 +105,163 @@ def _safe_rmtree(root: Path, target: Path) -> bool:
     return not resolved_target.exists()
 
 
+def _as_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _candidate_containers(payload: dict[str, Any], *, max_depth: int = 4) -> list[dict[str, Any]]:
+    """按广度优先列出信封里可能承载业务数据的字典（data/result/body 多层嵌套）。
+
+    dws 不同子命令的输出信封不完全一致：drive 常用 ``{ok, data}``，
+    wiki space/node 命令可能返回 ``{success, result}`` 或直接顶层对象。
+    这里不绑定某一种形状，只要业务字段出现在任意可识别层级都能找到。
+    """
+
+    if not isinstance(payload, dict):
+        return []
+    seen: set[int] = set()
+    ordered: list[dict[str, Any]] = [payload]
+    seen.add(id(payload))
+    frontier = [payload]
+    for _ in range(max_depth):
+        next_frontier: list[dict[str, Any]] = []
+        for block in frontier:
+            for key in ("result", "data", "body"):
+                child = block.get(key)
+                if isinstance(child, dict) and id(child) not in seen:
+                    seen.add(id(child))
+                    ordered.append(child)
+                    next_frontier.append(child)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return ordered
+
+
+def _find_list_block(
+    payload: dict[str, Any], keys: tuple[str, ...]
+) -> tuple[dict[str, Any], str, list[Any]]:
+    """在候选容器里找到第一个包含指定列表键的对象，返回 ``(容器, 键名, 列表)``。"""
+
+    for block in _candidate_containers(payload):
+        for key in keys:
+            value = block.get(key)
+            if isinstance(value, list):
+                return block, key, value
+    return payload, "", []
+
+
+def _find_field(
+    payload: dict[str, Any], block: dict[str, Any], keys: tuple[str, ...]
+) -> Any:
+    """按“列表所在容器 → 由内到外的信封层”查找字段，兼容分页字段落在父容器的形状。"""
+
+    containers = [block]
+    for container in reversed(_candidate_containers(payload)):
+        if container is not block:
+            containers.append(container)
+    for container in containers:
+        for key in keys:
+            if key in container and container.get(key) is not None:
+                return container.get(key)
+    return None
+
+
+def _normalize_list_entry(item: Any, *, wiki: bool = False) -> dict[str, Any] | None:
+    """把 drive/wiki 的目录条目归一成扫描器使用的形状。
+
+    - wiki 的 ``nodeType`` 是小写 ``folder``/``file``，统一转大写，目录判断大小写兼容；
+    - wiki 上传后 ``name`` 不带扩展名，扩展名在 ``extension`` 中，这里拼成
+      ``name.extension``，否则 ``.zip/.yml`` 识别会漏掉；
+    - 已是完整文件名（如 ``Demo.zip`` 且 extension=zip）时不重复拼接。
+    """
+
+    if not isinstance(item, dict):
+        return None
+    node_id = str(
+        item.get("nodeId")
+        or item.get("fileId")
+        or item.get("node_id")
+        or item.get("dentryId")
+        or ""
+    ).strip()
+    raw_name = str(item.get("name") or "").strip()
+    if not node_id or not raw_name:
+        return None
+    if wiki:
+        # wiki 的权威目录标记是 nodeType（小写 folder/file），优先于可能存在的其它 type 字段。
+        raw_type = item.get("nodeType") or item.get("node_type") or item.get("type") or "FILE"
+    else:
+        raw_type = item.get("type") or item.get("nodeType") or "FILE"
+    entry_type = str(raw_type).strip().upper()
+    extension = str(item.get("extension") or "").strip().lstrip(".")
+    name = raw_name
+    if extension and entry_type != "FOLDER":
+        lower_name = raw_name.lower()
+        lower_ext = extension.lower()
+        if lower_ext != "folder" and not lower_name.endswith(f".{lower_ext}"):
+            # 不能仅凭“名字里含点”判断已有扩展名：DemoApp_1.2.3 的最后一段是版本号。
+            name = f"{raw_name}.{extension}"
+    return {
+        "node_id": node_id,
+        "name": name,
+        "type": entry_type,
+        "size": _as_int(item.get("fileSize") or item.get("size") or item.get("sizeBytes")),
+        "dentry_id": str(item.get("dentryId") or ""),
+        "extension": extension,
+        "workspace_id": str(item.get("workspaceId") or item.get("spaceId") or ""),
+        "parent_id": str(item.get("parentFolderId") or item.get("folderId") or ""),
+        "wiki": bool(wiki),
+    }
+
+
+def _normalize_drive_entry(item: Any) -> dict[str, Any] | None:
+    """兼容旧调用名；drive/wiki 条目共用同一套归一化规则。"""
+
+    return _normalize_list_entry(item, wiki=False)
+
+
+def _normalize_inspect_node(block: dict[str, Any]) -> dict[str, Any]:
+    """归一 ``drive +inspect`` 结果：兼容小写 nodeType 与 spaceId/workspaceId/ws。"""
+
+    info = dict(block)
+    raw_type = info.get("nodeType") or info.get("node_type") or info.get("type") or ""
+    if raw_type:
+        # 保留服务端原字段，同时补齐大写 type，既有调用方判断 FOLDER 不受影响。
+        info["type"] = str(raw_type).strip().upper()
+        if not info.get("nodeType"):
+            info["nodeType"] = str(raw_type).strip().lower()
+    node_id = str(
+        info.get("fileId")
+        or info.get("nodeId")
+        or info.get("dentryUuid")
+        or info.get("dentryId")
+        or ""
+    ).strip()
+    if node_id:
+        if not info.get("fileId"):
+            info["fileId"] = node_id
+        if not info.get("nodeId"):
+            info["nodeId"] = node_id
+    raw_space = info.get("spaceId") or info.get("workspaceId") or info.get("ws")
+    if isinstance(raw_space, dict):
+        raw_space = (
+            raw_space.get("workspaceId")
+            or raw_space.get("spaceId")
+            or raw_space.get("id")
+            or ""
+        )
+    space_id = str(raw_space or "").strip()
+    if space_id:
+        info["spaceId"] = space_id
+        if not info.get("workspaceId"):
+            info["workspaceId"] = space_id
+    return info
+
+
 class DingTalkClient:
     """对 ``dws`` 命令的薄封装；测试可整体替换本类实例。"""
 
@@ -136,51 +294,80 @@ class DingTalkClient:
     def list_spaces(self, account_dir: Path) -> list[dict[str, Any]]:
         env = self._env(account_dir)
         spaces: list[dict[str, Any]] = []
-        for space_type in ("mySpace", "orgSpace"):
+        # 同时枚举钉盘（mySpace/orgSpace）与知识库（myWikiSpace/orgWikiSpace）。
+        # 知识库条目 ID 字段是 workspaceId、名称可能是 name，且根节点可能没有 rootFolderId。
+        for requested_type in ("mySpace", "orgSpace", "myWikiSpace", "orgWikiSpace"):
             cursor = ""
             finished = False
             for _page in range(50):
-                args = ["wiki", "space", "list", "--type", space_type]
+                args = ["wiki", "space", "list", "--type", requested_type]
                 if cursor:
                     args += ["--cursor", cursor]
                 payload = self._runner.run_json(args, env=env, timeout=60.0)
-                result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-                items = result.get("items") if isinstance(result.get("items"), list) else []
+                # 真实 dws 返回：知识库用 wikiSpaces（workspaceId/name），
+                # 钉盘空间用 items/spaces；同时兼容录制/旧版本形状。
+                list_keys = (
+                    ("wikiSpaces", "spaces", "items")
+                    if is_wiki_space_type(requested_type)
+                    else ("items", "spaces", "wikiSpaces")
+                )
+                block, _key, items = _find_list_block(payload, list_keys)
                 for item in items:
                     if not isinstance(item, dict):
                         continue
-                    space_id = str(item.get("spaceId") or "").strip()
-                    root_folder_id = str(item.get("rootFolderId") or "").strip()
+                    space_id = str(
+                        item.get("spaceId") or item.get("workspaceId") or ""
+                    ).strip()
+                    root_folder_id = str(
+                        item.get("rootFolderId") or item.get("rootNodeId") or ""
+                    ).strip()
                     if not space_id and not root_folder_id:
                         continue
+                    space_type = normalize_space_type(
+                        item.get("spaceType")
+                        or item.get("space_type")
+                        or requested_type
+                    )
                     spaces.append(
                         {
                             "space_id": space_id,
                             "space_name": str(
-                                item.get("spaceName") or space_id or root_folder_id
+                                item.get("spaceName")
+                                or item.get("name")
+                                or space_id
+                                or root_folder_id
                             ).strip(),
-                            "space_type": str(item.get("spaceType") or space_type).strip(),
+                            "space_type": space_type,
                             "root_folder_id": root_folder_id,
                             "create_time": item.get("createTime"),
                             "modify_time": item.get("modifyTime"),
                         }
                     )
-                next_token = (
-                    result.get("nextToken")
-                    or result.get("next_token")
-                    or payload.get("nextToken")
-                    or payload.get("next_token")
+                next_token = str(
+                    _find_field(
+                        payload,
+                        block,
+                        ("nextCursor", "next_cursor", "nextToken", "next_token"),
+                    )
                     or ""
                 )
+                has_more = _find_field(payload, block, ("hasMore",))
                 if next_token and str(next_token) != cursor:
                     cursor = str(next_token)
                     continue
+                if has_more is True:
+                    # hasMore=true 但游标没前进：继续请求只会原地打转，显式失败避免静默漏空间。
+                    raise AppError(
+                        CODE_BAD_REQUEST,
+                        f"钉盘/知识库空间列表分页未前进（{requested_type}）",
+                        field="dingtalk",
+                    )
                 finished = True
                 break
             if not finished:
                 raise AppError(
                     CODE_BAD_REQUEST,
-                    f"钉盘空间列表分页超过上限（{space_type}），未完整读取",
+                    f"钉盘/知识库空间列表分页超过上限（{requested_type}），未完整读取",
                     field="dingtalk",
                 )
         return spaces
@@ -191,22 +378,18 @@ class DingTalkClient:
             env=self._env(account_dir),
             timeout=60.0,
         )
-        candidates: list[Any] = [payload]
-        for key in ("result", "data"):
-            block = payload.get(key)
-            if isinstance(block, dict):
-                candidates.append(block)
-                for subkey in ("data", "result"):
-                    nested = block.get(subkey)
-                    if isinstance(nested, dict):
-                        candidates.append(nested)
-        for block in candidates:
-            if not isinstance(block, dict):
-                continue
+        containers = _candidate_containers(payload)
+        for block in containers:
             if isinstance(block.get("file"), dict):
-                return dict(block["file"])
-            if block.get("fileId") or block.get("nodeId") or block.get("type"):
-                return dict(block)
+                return _normalize_inspect_node(block["file"])
+        # 没包在 file 里时，先找带节点身份/明确 nodeType 的对象（兼容 wiki 小写）。
+        for block in containers:
+            if any(block.get(key) for key in ("fileId", "nodeId", "dentryUuid", "nodeType")):
+                return _normalize_inspect_node(block)
+        # 最后才回退到只有 type 字段的形状，避免误把信封外层字段当节点。
+        for block in containers:
+            if any(block.get(key) for key in ("type", "spaceId", "workspaceId", "ws")):
+                return _normalize_inspect_node(block)
         return {}
 
     def list_folder(
@@ -299,6 +482,134 @@ class DingTalkClient:
             cursor = next_cursor
         return {"files": files, "truncated": truncated, "pages": pages}
 
+    def list_wiki_folder(
+        self,
+        account_dir: Path,
+        workspace_id: str,
+        folder_id: str = "",
+        *,
+        limit: int = 50,
+        max_pages: int = 80,
+        max_items: int = 4000,
+    ) -> dict[str, Any]:
+        """列出知识库节点（``dws wiki node list``）。
+
+        ``folder_id`` 为空时不传 ``--folder``，表示列知识库根目录；
+        分页每页最多 50 条，游标使用 ``--cursor``。
+        """
+
+        workspace = str(workspace_id or "").strip()
+        if not workspace:
+            raise AppError(CODE_BAD_REQUEST, "缺少知识库空间 ID", field="workspace_id")
+        env = self._env(account_dir)
+        parent_id = str(folder_id or "").strip()
+        cursor = ""
+        files: list[dict[str, Any]] = []
+        truncated = False
+        pages = 0
+        while True:
+            if pages >= max_pages:
+                truncated = True
+                break
+            pages += 1
+            args = [
+                "wiki",
+                "node",
+                "list",
+                "--workspace",
+                workspace,
+            ]
+            if parent_id:
+                args += ["--folder", parent_id]
+            args += ["--limit", str(max(1, min(50, int(limit))))]
+            if cursor:
+                args += ["--cursor", cursor]
+            returncode, payload, raw = self._runner.run_raw_json(
+                args, env=env, timeout=60.0
+            )
+            if payload is None:
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    f"读取知识库目录失败：{raw or f'退出码 {returncode}'}",
+                    field="dingtalk",
+                )
+            error_raw = payload.get("error")
+            error_block = error_raw if isinstance(error_raw, dict) else {}
+            ok_flag = payload.get("ok")
+            if ok_flag is None:
+                ok_flag = payload.get("success", True)
+            failed = bool(
+                ok_flag is False
+                or error_block
+                or (isinstance(error_raw, str) and error_raw)
+            )
+            if failed:
+                details = (
+                    error_block.get("details")
+                    if isinstance(error_block.get("details"), dict)
+                    else {}
+                )
+                partial: list[Any] = []
+                for key in ("nodes", "items", "files"):
+                    if isinstance(details.get(key), list):
+                        partial = details[key]
+                        break
+                for item in partial:
+                    normalized = _normalize_list_entry(item, wiki=True)
+                    if normalized is not None:
+                        files.append(normalized)
+                subtype = str(error_block.get("subtype") or "")
+                if (
+                    partial
+                    and details.get("complete") is False
+                    and (
+                        "pagination" in subtype
+                        or str(details.get("status") or "") == "partial_success"
+                    )
+                ):
+                    truncated = True
+                    break
+                _raise_if_failed(payload, returncode or 1)
+
+            block, _key, raw_nodes = _find_list_block(payload, ("nodes", "items", "files"))
+            if not raw_nodes and not any(
+                isinstance(block.get(key), list) for key in ("nodes", "items", "files")
+            ):
+                raise AppError(
+                    CODE_BAD_REQUEST,
+                    f"读取知识库目录失败：响应缺少 nodes 列表（{parent_id or '根目录'}）",
+                    field="dingtalk",
+                )
+            for item in raw_nodes:
+                normalized = _normalize_list_entry(item, wiki=True)
+                if normalized is not None:
+                    files.append(normalized)
+            if len(files) >= max_items:
+                truncated = True
+                break
+
+            next_cursor = str(
+                _find_field(
+                    payload,
+                    block,
+                    ("nextCursor", "next_cursor", "nextToken", "next_token"),
+                )
+                or ""
+            )
+            has_more = _find_field(payload, block, ("hasMore",))
+            auto_complete = _find_field(payload, block, ("autoPageComplete",))
+            if has_more is False or auto_complete is True:
+                break
+            if not next_cursor:
+                if has_more is True:
+                    truncated = True
+                break
+            if next_cursor == cursor:
+                truncated = True
+                break
+            cursor = next_cursor
+        return {"files": files, "truncated": truncated, "pages": pages}
+
     def download_url(self, account_dir: Path, node_id: str) -> dict[str, Any]:
         payload = self._runner.run_json(
             ["drive", "download", "--node", str(node_id), "--url-only"],
@@ -344,30 +655,50 @@ class DingTalkClient:
         space_id: str = "",
         remote_name: str = "",
         overwrite_node_id: str = "",
+        space_type: str = "",
         timeout: float = 900.0,
     ) -> dict[str, Any]:
-        """上传工作目录内的普通文件；本地文件名会用作相对 --file 参数。"""
+        """上传工作目录内的普通文件；本地文件名会用作相对 --file 参数。
+
+        知识库（wiki）必须走 ``--workspace <workspaceId>``（不能只传 ``--space-id``）；
+        覆盖已有节点时使用 ``--node <nodeId> --workspace <workspaceId>``。
+        """
         source = Path(local_path)
         if not source.is_file():
             raise AppError(CODE_BAD_REQUEST, f"待上传文件不存在：{source}", field="dingtalk")
+        is_wiki = is_wiki_space_type(space_type)
+        workspace = str(space_id or "").strip()
+        if is_wiki and not workspace:
+            raise AppError(CODE_BAD_REQUEST, "知识库上传缺少 workspaceId", field="workspace_id")
         args = ["drive", "+upload", "--file", source.name, "--yes"]
         if remote_name:
             args += ["--file-name", str(remote_name)]
-        if overwrite_node_id:
-            args += ["--node", str(overwrite_node_id)]
-        elif folder_id:
-            args += ["--folder", str(folder_id)]
-            if space_id:
+        if is_wiki:
+            if overwrite_node_id:
+                args += ["--node", str(overwrite_node_id)]
+            elif folder_id:
+                args += ["--folder", str(folder_id)]
+            args += ["--workspace", workspace]
+        else:
+            if overwrite_node_id:
+                args += ["--node", str(overwrite_node_id)]
+            elif folder_id:
+                args += ["--folder", str(folder_id)]
+                if space_id:
+                    args += ["--space-id", str(space_id)]
+            elif space_id:
                 args += ["--space-id", str(space_id)]
-        elif space_id:
-            args += ["--space-id", str(space_id)]
         payload = self._runner.run_json(
             args,
             env=self._env(account_dir),
             cwd=source.parent,
             timeout=timeout,
         )
-        return _extract_node_result(payload, fallback_name=remote_name or source.name)
+        result = _extract_node_result(payload, fallback_name=remote_name or source.name)
+        if is_wiki:
+            result["space_type"] = normalize_space_type(space_type)
+            result["space_id"] = workspace
+        return result
 
     def create_folder(
         self,
@@ -376,20 +707,66 @@ class DingTalkClient:
         *,
         folder_id: str = "",
         space_id: str = "",
+        space_type: str = "",
     ) -> dict[str, Any]:
-        args = ["drive", "+create-folder", "--name", str(name)]
-        if folder_id:
-            args += ["--folder", str(folder_id)]
-        if space_id:
-            args += ["--space-id", str(space_id)]
+        if is_wiki_space_type(space_type):
+            workspace = str(space_id or "").strip()
+            if not workspace:
+                raise AppError(
+                    CODE_BAD_REQUEST, "创建知识库目录缺少 workspaceId", field="workspace_id"
+                )
+            args = [
+                "wiki",
+                "node",
+                "create",
+                "--workspace",
+                workspace,
+                "--name",
+                str(name),
+                "--type",
+                "folder",
+            ]
+            if folder_id:
+                args += ["--folder", str(folder_id)]
+        else:
+            args = ["drive", "+create-folder", "--name", str(name)]
+            if folder_id:
+                args += ["--folder", str(folder_id)]
+            if space_id:
+                args += ["--space-id", str(space_id)]
         payload = self._runner.run_json(
             args, env=self._env(account_dir), timeout=60.0
         )
         return _extract_node_result(payload, fallback_name=str(name))
 
-    def delete_node(self, account_dir: Path, node_id: str) -> dict[str, Any]:
+    def delete_node(
+        self,
+        account_dir: Path,
+        node_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict[str, Any]:
+        if is_wiki_space_type(space_type):
+            workspace = str(space_id or "").strip()
+            if not workspace:
+                raise AppError(
+                    CODE_BAD_REQUEST, "删除知识库节点缺少 workspaceId", field="workspace_id"
+                )
+            args = [
+                "wiki",
+                "node",
+                "delete",
+                "--workspace",
+                workspace,
+                "--node",
+                str(node_id),
+                "--yes",
+            ]
+        else:
+            args = ["drive", "+delete", "--node", str(node_id), "--yes"]
         payload = self._runner.run_json(
-            ["drive", "+delete", "--node", str(node_id), "--yes"],
+            args,
             env=self._env(account_dir),
             timeout=60.0,
         )
@@ -404,31 +781,10 @@ class DingTalkClient:
         )
 
 
-def _normalize_drive_entry(item: Any) -> dict[str, Any] | None:
-    if not isinstance(item, dict):
-        return None
-    node_id = str(item.get("nodeId") or item.get("fileId") or "").strip()
-    name = str(item.get("name") or "").strip()
-    if not node_id or not name:
-        return None
-    entry_type = str(item.get("type") or "FILE").upper()
-    return {
-        "node_id": node_id,
-        "name": name,
-        "type": entry_type,
-        "size": int(item.get("fileSize") or item.get("size") or 0),
-        "dentry_id": str(item.get("dentryId") or ""),
-    }
-
-
 def _extract_node_result(payload: dict[str, Any], *, fallback_name: str = "") -> dict[str, Any]:
     """从 ``+upload`` / ``+create-folder`` 的回执里尽量提取稳定节点信息。"""
     candidates: list[dict[str, Any]] = []
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    nested = data.get("data") if isinstance(data.get("data"), dict) else {}
-    for block in (data, nested, payload):
-        if not isinstance(block, dict):
-            continue
+    for block in _candidate_containers(payload):
         for key in ("file", "folder", "node", "item"):
             value = block.get(key)
             if isinstance(value, dict):
@@ -442,16 +798,25 @@ def _extract_node_result(payload: dict[str, Any], *, fallback_name: str = "") ->
             block.get("fileId")
             or block.get("nodeId")
             or block.get("dentryUuid")
+            or block.get("dentryId")
             or ""
         ).strip()
         name = str(block.get("name") or "").strip()
-        size = int(block.get("size") or block.get("fileSize") or 0)
+        size = _as_int(block.get("size") or block.get("fileSize") or block.get("sizeBytes"))
         if node_id:
+            break
+    workspace_id = ""
+    for block in candidates:
+        workspace_id = str(
+            block.get("workspaceId") or block.get("spaceId") or ""
+        ).strip()
+        if workspace_id:
             break
     return {
         "node_id": node_id,
         "name": name or fallback_name,
         "size": size,
+        "workspace_id": workspace_id,
         "raw": payload,
     }
 
@@ -696,7 +1061,11 @@ class DingTalkService:
     def start_login(self, *, target_account_id: str = "") -> dict[str, Any]:
         self._require_available()
         session_id = uuid.uuid4().hex[:12]
-        slot_dir = self._slots_root / session_id
+        # 与 _runtime_dir_for_meta 保持同一套真实路径：实例 home 的 data/dingtalk
+        # 可能是 junction/软链（多实例共享隔离授权），dws 在 Windows 上按
+        # DWS_KEYCHAIN_DIR 的绝对路径派生注册表命名空间；登录时若用未 resolve
+        # 的 junction 路径，凭据会写进另一命名空间，随后读取（resolve 后）读不到。
+        slot_dir = (self._slots_root / session_id).resolve()
         _ensure_private_dir(slot_dir)
         runner = self._runner or getattr(self._client, "runner", None)
         if runner is None:
@@ -1014,12 +1383,30 @@ class DingTalkService:
             return {"account_id": meta["id"], "spaces": spaces, "warnings": []}
 
         def probe_space(space: dict[str, Any]) -> dict[str, Any]:
+            if is_wiki_space_type(space.get("space_type")):
+                # 知识库根节点可能没有 rootFolderId：直接列库根（不传 --folder）
+                # 就能同时验证授权与空间可读性，空知识库也合法。
+                space_id = str(space.get("space_id") or "").strip()
+                if not space_id:
+                    return {**space, "readable": False, "error": "知识库空间缺少 workspaceId"}
+                try:
+                    client.list_wiki_folder(
+                        directory,
+                        space_id,
+                        "",
+                        limit=1,
+                        max_pages=1,
+                        max_items=1,
+                    )
+                    return {**space, "readable": True, "error": ""}
+                except AppError as exc:
+                    return {**space, "readable": False, "error": exc.message}
             root_id = str(space.get("root_folder_id") or "")
             if not root_id:
                 return {**space, "readable": False, "error": "空间缺少根目录 ID"}
             try:
                 info = client.inspect_node(directory, root_id)
-                info_type = str(info.get("type") or "").upper()
+                info_type = str(info.get("type") or info.get("nodeType") or "").strip().upper()
                 info_id = str(info.get("fileId") or info.get("nodeId") or "").strip()
                 readable = info_type == "FOLDER" and (not info_id or info_id == root_id)
                 if not info:
@@ -1043,23 +1430,42 @@ class DingTalkService:
             enriched = list(pool.map(probe_space, spaces))
         return {"account_id": meta["id"], "spaces": enriched, "warnings": []}
 
-    def list_folders(self, account_id: str, folder_id: str) -> dict[str, Any]:
+    def list_folders(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
         folder = str(folder_id or "").strip()
-        if not folder:
-            raise AppError(CODE_BAD_REQUEST, "缺少文件夹 ID", field="folder_id")
+        workspace = str(space_id or "").strip()
+        normalized_type = normalize_space_type(space_type)
+        is_wiki = is_wiki_space_type(normalized_type)
         client = self._require_client()
         directory = self._runtime_dir_for_meta(meta)
-        listing = client.list_folder(directory, folder)
-        folders = [
-            {"folder_id": item["node_id"], "name": item["name"]}
-            for item in listing.get("files") or []
-            if item.get("type") == "FOLDER"
-        ]
+        if is_wiki:
+            if not workspace:
+                raise AppError(CODE_BAD_REQUEST, "缺少知识库空间 ID", field="space_id")
+            # 知识库根目录的 rootFolderId 可为空：folder_id 为空时不传 --folder 列库根。
+            listing = client.list_wiki_folder(directory, workspace, folder)
+        else:
+            if not folder:
+                raise AppError(CODE_BAD_REQUEST, "缺少文件夹 ID", field="folder_id")
+            listing = client.list_folder(directory, folder)
+        folders: list[dict[str, str]] = []
+        for raw in listing.get("files") or []:
+            item = _normalize_list_entry(raw, wiki=is_wiki)
+            if item is None or item.get("type") != "FOLDER":
+                continue
+            folders.append({"folder_id": item["node_id"], "name": item["name"]})
         folders.sort(key=lambda item: item["name"].lower())
         return {
             "account_id": meta["id"],
             "folder_id": folder,
+            "space_id": workspace,
+            "space_type": normalized_type,
             "folders": folders,
             "truncated": bool(listing.get("truncated")),
         }
@@ -1069,10 +1475,23 @@ class DingTalkService:
         client = self._require_client()
         return client.inspect_node(self._runtime_dir_for_meta(meta), str(node_id))
 
-    def list_folder(self, account_id: str, folder_id: str) -> dict[str, Any]:
+    def list_folder(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
         client = self._require_client()
-        return client.list_folder(self._runtime_dir_for_meta(meta), str(folder_id))
+        directory = self._runtime_dir_for_meta(meta)
+        if is_wiki_space_type(space_type):
+            workspace = str(space_id or "").strip()
+            if not workspace:
+                raise AppError(CODE_BAD_REQUEST, "缺少知识库空间 ID", field="space_id")
+            return client.list_wiki_folder(directory, workspace, str(folder_id or ""))
+        return client.list_folder(directory, str(folder_id))
 
     def download_url(self, account_id: str, node_id: str) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
@@ -1095,24 +1514,38 @@ class DingTalkService:
         space_id: str = "",
         remote_name: str = "",
         overwrite_node_id: str = "",
+        space_type: str = "",
     ) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
         client = self._require_client()
+        directory = self._runtime_dir_for_meta(meta)
+        is_wiki = is_wiki_space_type(space_type)
         result = client.upload_file(
-            self._runtime_dir_for_meta(meta),
+            directory,
             Path(local_path),
             folder_id=folder_id,
             space_id=space_id,
             remote_name=remote_name,
             overwrite_node_id=overwrite_node_id,
+            space_type=space_type,
         )
         # 回执缺少 nodeId 时，再列一次目标目录按名称补查，确保写后有稳定证据。
-        if not result.get("node_id") and not overwrite_node_id and folder_id:
+        if not result.get("node_id") and not overwrite_node_id and (folder_id or is_wiki):
             try:
-                listing = client.list_folder(self._runtime_dir_for_meta(meta), folder_id)
+                if is_wiki:
+                    listing = client.list_wiki_folder(
+                        directory, str(space_id or "").strip(), str(folder_id or "")
+                    )
+                else:
+                    listing = client.list_folder(directory, folder_id)
                 target_name = str(remote_name or Path(local_path).name)
-                for item in listing.get("files") or []:
-                    if item.get("name") == target_name:
+                for raw in listing.get("files") or []:
+                    item = _normalize_list_entry(raw, wiki=is_wiki)
+                    if (
+                        item is not None
+                        and item.get("name") == target_name
+                        and str(item.get("type") or "FILE").upper() != "FOLDER"
+                    ):
                         result["node_id"] = item["node_id"]
                         result["name"] = item["name"]
                         result["size"] = item["size"]
@@ -1128,6 +1561,7 @@ class DingTalkService:
         *,
         folder_id: str = "",
         space_id: str = "",
+        space_type: str = "",
     ) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
         client = self._require_client()
@@ -1136,12 +1570,25 @@ class DingTalkService:
             name,
             folder_id=folder_id,
             space_id=space_id,
+            space_type=space_type,
         )
 
-    def delete_node(self, account_id: str, node_id: str) -> dict[str, Any]:
+    def delete_node(
+        self,
+        account_id: str,
+        node_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict[str, Any]:
         meta = self.get_account_meta(account_id)
         client = self._require_client()
-        return client.delete_node(self._runtime_dir_for_meta(meta), node_id)
+        return client.delete_node(
+            self._runtime_dir_for_meta(meta),
+            node_id,
+            space_id=space_id,
+            space_type=space_type,
+        )
 
     def scan_folder_tree(
         self,
@@ -1149,6 +1596,8 @@ class DingTalkService:
         start_folder_id: str,
         *,
         depth: int = 3,
+        space_type: str = "",
+        space_id: str = "",
         max_folders: int = 200,
         max_files: int = 4000,
     ) -> dict[str, Any]:
@@ -1157,7 +1606,13 @@ class DingTalkService:
         client = self._require_client()
         directory = self._runtime_dir_for_meta(meta)
         start = str(start_folder_id or "").strip()
-        if not start:
+        workspace = str(space_id or "").strip()
+        is_wiki = is_wiki_space_type(space_type)
+        if is_wiki:
+            if not workspace:
+                raise AppError(CODE_BAD_REQUEST, "缺少知识库空间 ID", field="space_id")
+            # 知识库根节点可能没有 rootFolderId：空 start 表示从库根开始扫描。
+        elif not start:
             raise AppError(CODE_BAD_REQUEST, "缺少扫描起始文件夹", field="folder_id")
         max_depth = max(1, min(5, int(depth or 3)))
         queue: list[tuple[str, str, int]] = [(start, "", 1)]
@@ -1177,7 +1632,10 @@ class DingTalkService:
                 warnings.append(f"子目录数量超过上限 {max_folders}，已停止继续扫描")
                 break
             try:
-                listing = client.list_folder(directory, folder_id)
+                if is_wiki:
+                    listing = client.list_wiki_folder(directory, workspace, folder_id)
+                else:
+                    listing = client.list_folder(directory, folder_id)
             except AppError as exc:
                 if level == 1:
                     raise
@@ -1188,8 +1646,12 @@ class DingTalkService:
             if listing.get("truncated"):
                 truncated = True
                 warnings.append(f"目录分页未证明完整：{folder_path or '根目录'}")
-            for entry in listing.get("files") or []:
-                entry_type = str(entry.get("type") or "").upper()
+            for raw in listing.get("files") or []:
+                entry = _normalize_list_entry(raw, wiki=is_wiki)
+                if entry is None:
+                    continue
+                # 目录判断大小写兼容：drive 的 FOLDER / wiki 的小写 folder 都归一成大写。
+                entry_type = str(entry.get("type") or "").strip().upper()
                 name = str(entry.get("name") or "")
                 node_id = str(entry.get("node_id") or "")
                 if not name or not node_id:
@@ -1208,7 +1670,7 @@ class DingTalkService:
                         {
                             "node_id": node_id,
                             "name": name,
-                            "size": int(entry.get("size") or 0),
+                            "size": _as_int(entry.get("size")),
                             "type": entry_type,
                             "folder_id": folder_id,
                             "folder_path": folder_path,
@@ -1223,10 +1685,22 @@ class DingTalkService:
         return {"files": files, "warnings": warnings, "truncated": truncated}
 
     def collect_source_items(
-        self, account_id: str, start_folder_id: str, *, depth: int = 3
+        self,
+        account_id: str,
+        start_folder_id: str,
+        *,
+        depth: int = 3,
+        space_type: str = "",
+        space_id: str = "",
     ) -> dict[str, Any]:
         """扫描并按文件名/AppItem yml 规则生成仓库目录条目。"""
-        scan = self.scan_folder_tree(account_id, start_folder_id, depth=depth)
+        scan = self.scan_folder_tree(
+            account_id,
+            start_folder_id,
+            depth=depth,
+            space_type=space_type,
+            space_id=space_id,
+        )
 
         def read_yml(node_id: str) -> str:
             return self.download_text(account_id, node_id)

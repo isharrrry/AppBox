@@ -31,6 +31,7 @@ class FakeDingTalk:
                 "updated_at": 1.0,
             }
         }
+        self.folder_calls: list[dict] = []
         self.settings_value = {
             "dws_path": "",
             "dws_available": True,
@@ -95,11 +96,28 @@ class FakeDingTalk:
             "warnings": [],
         }
 
-    def list_folders(self, account_id: str, folder_id: str) -> dict:
+    def list_folders(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
         self.get_account_meta(account_id)
+        self.folder_calls.append(
+            {
+                "account_id": account_id,
+                "folder_id": folder_id,
+                "space_id": space_id,
+                "space_type": space_type,
+            }
+        )
         return {
             "account_id": account_id,
             "folder_id": folder_id,
+            "space_id": space_id,
+            "space_type": space_type,
             "folders": [{"folder_id": "sub-1", "name": "示例应用目录"}],
             "truncated": False,
         }
@@ -116,7 +134,8 @@ def _make_client(tmp_path: Path):
     store = SqliteStore(tmp_path / "apphub.sqlite3")
     credentials = Credentials(tmp_path / "config" / "credentials.json")
     paths = AppPaths(tmp_path / "data")
-    repo = RepositoryService(store, credentials, paths, dingtalk=FakeDingTalk())
+    fake = FakeDingTalk()
+    repo = RepositoryService(store, credentials, paths, dingtalk=fake)
     app = FastAPI()
 
     @app.exception_handler(AppError)
@@ -124,11 +143,11 @@ def _make_client(tmp_path: Path):
         return JSONResponse(envelope(exc.code, exc.message))
 
     app.include_router(build_repositories_router(repo), prefix="/api/repositories")
-    return TestClient(app), repo, store
+    return TestClient(app), repo, store, fake
 
 
 def test_dingtalk_accounts_and_settings_routes(tmp_path):
-    client, _repo, store = _make_client(tmp_path)
+    client, _repo, store, _fake = _make_client(tmp_path)
     try:
         body = client.get("/api/repositories/dingtalk/accounts").json()
         assert body["code"] == 0
@@ -147,7 +166,7 @@ def test_dingtalk_accounts_and_settings_routes(tmp_path):
 
 
 def test_dingtalk_login_routes(tmp_path):
-    client, _repo, store = _make_client(tmp_path)
+    client, _repo, store, _fake = _make_client(tmp_path)
     try:
         started = client.post("/api/repositories/dingtalk/accounts/login", json={}).json()
         assert started["code"] == 0
@@ -172,7 +191,7 @@ def test_dingtalk_login_routes(tmp_path):
 
 
 def test_dingtalk_spaces_folders_add_and_delete_routes(tmp_path):
-    client, repo, store = _make_client(tmp_path)
+    client, repo, store, fake = _make_client(tmp_path)
     try:
         spaces = client.get("/api/repositories/dingtalk/accounts/dd-1/spaces").json()
         assert spaces["code"] == 0
@@ -184,6 +203,19 @@ def test_dingtalk_spaces_folders_add_and_delete_routes(tmp_path):
         ).json()
         assert folders["code"] == 0
         assert folders["data"]["folders"][0]["folder_id"] == "sub-1"
+
+        # 知识库目录浏览：query 透传 space_id / space_type，且允许 folder_id 为空（库根）。
+        wiki_folders = client.get(
+            "/api/repositories/dingtalk/accounts/dd-1/folders",
+            params={"space_id": "ws-1", "space_type": "orgWikiSpace"},
+        ).json()
+        assert wiki_folders["code"] == 0
+        assert fake.folder_calls[-1] == {
+            "account_id": "dd-1",
+            "folder_id": "",
+            "space_id": "ws-1",
+            "space_type": "orgWikiSpace",
+        }
 
         added = client.post(
             "/api/repositories/dingtalk/accounts/dd-1/spaces/add",

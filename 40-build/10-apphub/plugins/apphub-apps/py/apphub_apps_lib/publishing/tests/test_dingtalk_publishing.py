@@ -24,6 +24,8 @@ class FakeDingTalk:
         self.yml_texts: dict[str, str] = {}
         self.upload_calls: list[dict] = []
         self.deleted: list[str] = []
+        self.delete_calls: list[dict] = []
+        self.list_folder_calls: list[dict] = []
         self.fail_on_upload_index: int | None = None
         self.truncated = False
         self._seq = 0
@@ -31,7 +33,22 @@ class FakeDingTalk:
             if item.get("name", "").endswith((".yml", ".yaml")) and "text" in item:
                 self.yml_texts[item["node_id"]] = item["text"]
 
-    def list_folder(self, account_id: str, folder_id: str) -> dict:
+    def list_folder(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
+        self.list_folder_calls.append(
+            {
+                "account_id": account_id,
+                "folder_id": folder_id,
+                "space_id": space_id,
+                "space_type": space_type,
+            }
+        )
         return {
             "files": [
                 {"node_id": item["node_id"], "name": item["name"], "type": "FILE", "size": len(item.get("text", ""))}
@@ -55,6 +72,7 @@ class FakeDingTalk:
         space_id: str = "",
         remote_name: str = "",
         overwrite_node_id: str = "",
+        space_type: str = "",
     ) -> dict:
         index = len(self.upload_calls)
         call = {
@@ -65,6 +83,7 @@ class FakeDingTalk:
             "space_id": space_id,
             "remote_name": remote_name,
             "overwrite_node_id": overwrite_node_id,
+            "space_type": space_type,
         }
         self.upload_calls.append(call)
         if self.fail_on_upload_index is not None and index == self.fail_on_upload_index:
@@ -89,8 +108,23 @@ class FakeDingTalk:
             )
         return {"node_id": node_id, "name": remote_name, "size": Path(local_path).stat().st_size}
 
-    def delete_node(self, account_id: str, node_id: str) -> dict:
+    def delete_node(
+        self,
+        account_id: str,
+        node_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
         self.deleted.append(node_id)
+        self.delete_calls.append(
+            {
+                "account_id": account_id,
+                "node_id": node_id,
+                "space_id": space_id,
+                "space_type": space_type,
+            }
+        )
         self.entries = [item for item in self.entries if item["node_id"] != node_id]
         return {"ok": True}
 
@@ -141,6 +175,7 @@ def _setup(tmp_path: Path, fake: FakeDingTalk, *, source_overrides: dict | None 
         "protocol": "dingtalk",
         "auth_id": "dd-1",
         "space_id": "s1",
+        "space_type": "",
         "space_name": "示例软件空间",
         "root_folder_id": "root-1",
         "folder_id": "folder-1",
@@ -150,9 +185,9 @@ def _setup(tmp_path: Path, fake: FakeDingTalk, *, source_overrides: dict | None 
     }
     source.update(source_overrides or {})
     store.execute(
-        "INSERT INTO sources (id, name, url, protocol, is_public, auth_id, space_id, space_name, "
+        "INSERT INTO sources (id, name, url, protocol, is_public, auth_id, space_id, space_type, space_name, "
         "root_folder_id, folder_id, folder_path, scan_depth, enabled, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 1.0)",
+        "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, 1.0)",
         (
             source["id"],
             source["name"],
@@ -160,6 +195,7 @@ def _setup(tmp_path: Path, fake: FakeDingTalk, *, source_overrides: dict | None 
             source["protocol"],
             source["auth_id"],
             source["space_id"],
+            source["space_type"],
             source["space_name"],
             source["root_folder_id"],
             source["folder_id"],
@@ -313,3 +349,99 @@ def test_push_dingtalk_requires_auth_folder_and_integration(tmp_path):
     with pytest.raises(AppError) as info:
         plain.push("inst-rts", "src-dd")
     assert info.value.code == CODE_PUBLISH_FAILED
+
+
+def test_push_dingtalk_wiki_root_passes_workspace_and_space_type(tmp_path):
+    fake = FakeDingTalk()
+    service, _store, _root = _setup(
+        tmp_path,
+        fake,
+        source_overrides={
+            "space_type": "orgWikiSpace",
+            "space_id": "ws-1",
+            "space_name": "示例知识库",
+            "root_folder_id": "",
+            "folder_id": "",
+            "url": "dingtalk://ws-1/",
+        },
+    )
+    result = service.push("inst-rts", "src-dd")
+    assert result["protocol"] == "dingtalk"
+    assert len(fake.upload_calls) == 2
+    zip_call, yml_call = fake.upload_calls
+    for call in (zip_call, yml_call):
+        assert call["space_type"] == "orgWikiSpace"
+        assert call["space_id"] == "ws-1"
+        assert call["folder_id"] == ""
+    assert fake.list_folder_calls[0] == {
+        "account_id": "dd-1",
+        "folder_id": "",
+        "space_id": "ws-1",
+        "space_type": "orgWikiSpace",
+    }
+    assert result["remote"]["zip"]["name"] == "DemoApp_1.2.3.zip"
+    assert result["remote"]["yml"]["name"] == "DemoApp_1.2.3.yml"
+
+
+def test_push_dingtalk_wiki_existing_yml_uses_overwrite_node(tmp_path):
+    existing_yml = (
+        "Name: 旧名称\n"
+        "Uri: DemoApp\n"
+        "Version: 1.2.3\n"
+        "InitFile: DemoApp.exe\n"
+        "CustomField: keep-me\n"
+    )
+    fake = FakeDingTalk(
+        entries=[{"node_id": "wiki-yml-old", "name": "DemoApp_1.2.3.yml", "text": existing_yml}]
+    )
+    service, _store, _root = _setup(
+        tmp_path,
+        fake,
+        source_overrides={
+            "space_type": "orgWikiSpace",
+            "space_id": "ws-1",
+            "space_name": "示例知识库",
+            "root_folder_id": "",
+            "folder_id": "wiki-dir",
+            "url": "dingtalk://ws-1/wiki-dir",
+        },
+    )
+    result = service.push("inst-rts", "src-dd")
+    assert result["remote"]["yml"]["updated"] is True
+    assert result["remote"]["yml"]["node_id"] == "wiki-yml-old"
+    yml_call = fake.upload_calls[1]
+    assert yml_call["overwrite_node_id"] == "wiki-yml-old"
+    assert yml_call["space_type"] == "orgWikiSpace"
+    assert yml_call["space_id"] == "ws-1"
+    merged = parse_appitem_raw(yml_call["bytes"].decode("utf-8"))
+    assert merged["CustomField"] == "keep-me"
+    assert merged["Name"] == "DemoApp 主控"
+
+
+def test_push_dingtalk_wiki_rolls_back_zip_with_workspace_when_yml_fails(tmp_path):
+    fake = FakeDingTalk()
+    fake.fail_on_upload_index = 1
+    service, _store, _root = _setup(
+        tmp_path,
+        fake,
+        source_overrides={
+            "space_type": "orgWikiSpace",
+            "space_id": "ws-1",
+            "space_name": "示例知识库",
+            "root_folder_id": "",
+            "folder_id": "",
+            "url": "dingtalk://ws-1/",
+        },
+    )
+    with pytest.raises(AppError) as info:
+        service.push("inst-rts", "src-dd")
+    assert info.value.code == CODE_PUBLISH_FAILED
+    assert "回滚" in info.value.message
+    assert fake.delete_calls == [
+        {
+            "account_id": "dd-1",
+            "node_id": "uploaded-1",
+            "space_id": "ws-1",
+            "space_type": "orgWikiSpace",
+        }
+    ]

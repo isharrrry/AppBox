@@ -53,6 +53,14 @@ class FakeDingTalk:
                 "readable": False,
                 "error": "您没有权限访问该文件",
             },
+            {
+                "space_id": "ws-1",
+                "space_name": "示例知识库",
+                "space_type": "orgWikiSpace",
+                "root_folder_id": "",
+                "readable": True,
+                "error": "",
+            },
         ]
         self.folders = {
             "root-1": [
@@ -62,7 +70,29 @@ class FakeDingTalk:
                 {"fileId": "not-folder", "name": "说明.txt", "type": "FILE", "spaceId": "s1"},
             ]
         }
+        # 知识库检查节点：故意用小写 nodeType + workspaceId + nodeId，覆盖 inspect 兼容逻辑。
+        self.wiki_nodes = {
+            "wiki-sub": {
+                "nodeId": "wiki-sub",
+                "name": "项目管理",
+                "nodeType": "folder",
+                "workspaceId": "ws-1",
+            },
+            "wiki-sub-2": {
+                "nodeId": "wiki-sub-2",
+                "name": "规范文档",
+                "nodeType": "folder",
+                "workspaceId": "ws-1",
+            },
+            "wiki-file": {
+                "nodeId": "wiki-file",
+                "name": "说明文档",
+                "nodeType": "file",
+                "workspaceId": "ws-1",
+            },
+        }
         self.collect_calls: list[dict] = []
+        self.folder_calls: list[dict] = []
         self.items_by_folder = {
             "root-1": [
                 {
@@ -113,6 +143,34 @@ class FakeDingTalk:
                 }
             ],
         }
+        self.wiki_items_by_folder: dict[str, list[dict]] = {
+            "ws-1:": [
+                {
+                    "app_key": "WikiApp",
+                    "version": "2.0.0",
+                    "name": "WikiApp",
+                    "category": "知识库应用",
+                    "description": "知识库应用包：WikiApp_2.0.0.zip",
+                    "init_file": "WikiApp.exe",
+                    "item_type": 3,
+                    "size_text": "2.0 MB",
+                    "icon": "",
+                    "digest": "",
+                    "extra": {
+                        "download_node_id": "wiki-zip-node",
+                        "zip_name": "WikiApp_2.0.0.zip",
+                        "zip_size_bytes": 2097152,
+                        "rel_path": "WikiApp_2.0.0.zip",
+                        "yml_name": "",
+                        "yml_node_id": "",
+                        "entry_hint": "WikiApp.exe",
+                        "source_kind": "filename",
+                        "plugin_hint": False,
+                        "unverified": True,
+                    },
+                }
+            ]
+        }
         self.deleted: list[str] = []
         self.warnings: list[str] = []
         self.truncated = False
@@ -154,20 +212,64 @@ class FakeDingTalk:
         self.get_account_meta(account_id)
         return {"account_id": account_id, "spaces": [dict(space) for space in self.spaces], "warnings": []}
 
-    def list_folders(self, account_id: str, folder_id: str) -> dict:
-        return {"account_id": account_id, "folder_id": folder_id, "folders": [], "truncated": False}
+    def list_folders(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
+        self.folder_calls.append(
+            {
+                "account_id": account_id,
+                "folder_id": folder_id,
+                "space_id": space_id,
+                "space_type": space_type,
+            }
+        )
+        return {
+            "account_id": account_id,
+            "folder_id": folder_id,
+            "space_id": space_id,
+            "space_type": space_type,
+            "folders": [],
+            "truncated": False,
+        }
 
     def inspect_node(self, account_id: str, node_id: str) -> dict:
+        if node_id in self.wiki_nodes:
+            return dict(self.wiki_nodes[node_id])
         for nodes in self.folders.values():
             for node in nodes:
                 if node["fileId"] == node_id:
                     return dict(node)
         raise AppError(CODE_NOT_FOUND, f"节点不存在：{node_id}", field="folder_id")
 
-    def collect_source_items(self, account_id: str, start_folder_id: str, *, depth: int = 3) -> dict:
-        self.collect_calls.append({"account_id": account_id, "folder_id": start_folder_id, "depth": depth})
+    def collect_source_items(
+        self,
+        account_id: str,
+        start_folder_id: str,
+        *,
+        depth: int = 3,
+        space_type: str = "",
+        space_id: str = "",
+    ) -> dict:
+        self.collect_calls.append(
+            {
+                "account_id": account_id,
+                "folder_id": start_folder_id,
+                "depth": depth,
+                "space_type": space_type,
+                "space_id": space_id,
+            }
+        )
+        if space_type in ("myWikiSpace", "orgWikiSpace"):
+            items = self.wiki_items_by_folder.get(f"{space_id}:{start_folder_id}", [])
+        else:
+            items = self.items_by_folder.get(start_folder_id, [])
         return {
-            "items": [dict(item) for item in self.items_by_folder.get(start_folder_id, [])],
+            "items": [dict(item) for item in items],
             "warnings": list(self.warnings),
             "truncated": bool(self.truncated),
         }
@@ -221,7 +323,13 @@ def test_dingtalk_source_unlocks_repository_and_refreshes_catalog(tmp_path):
         assert refreshed["refreshed"][0]["count"] == 1
         assert refreshed["refreshed"][0]["warnings"] == []
         assert fake.collect_calls == [
-            {"account_id": "dd-1", "folder_id": "root-1", "depth": 2}
+            {
+                "account_id": "dd-1",
+                "folder_id": "root-1",
+                "depth": 2,
+                "space_type": "orgSpace",
+                "space_id": "s1",
+            }
         ]
         catalog = service.list_catalog()
         assert catalog["total"] == 1
@@ -670,5 +778,246 @@ def test_dingtalk_add_sources_rejects_inspect_without_folder_type(tmp_path):
             )
         assert info.value.code == CODE_BAD_REQUEST
         assert "不是文件夹" in info.value.message
+    finally:
+        store.close()
+
+
+def test_dingtalk_add_wiki_root_source_without_root_folder_id(tmp_path):
+    store, service, fake, _ = _service(tmp_path)
+    try:
+        added = service.dingtalk_add_sources(
+            "dd-1", {"items": [{"space_id": "ws-1", "scan_depth": 2}]}
+        )
+        assert len(added["added"]) == 1
+        source = added["added"][0]
+        assert source["space_id"] == "ws-1"
+        assert source["space_type"] == "orgWikiSpace"
+        assert source["space_name"] == "示例知识库"
+        assert source["root_folder_id"] == ""
+        assert source["folder_id"] == ""
+        assert source["folder_path"] == ""
+        assert source["url"] == "dingtalk://ws-1/"
+        assert service.is_unlocked() is True
+
+        refreshed = service.refresh(source["id"])
+        assert refreshed["refreshed"][0]["ok"] is True
+        assert refreshed["refreshed"][0]["count"] == 1
+        assert fake.collect_calls[-1] == {
+            "account_id": "dd-1",
+            "folder_id": "",
+            "depth": 2,
+            "space_type": "orgWikiSpace",
+            "space_id": "ws-1",
+        }
+        item = service.list_catalog()["items"][0]
+        assert item["app_key"] == "WikiApp"
+        assert item["space_name"] == "示例知识库"
+        assert item["full_path"] == "示例知识库/WikiApp_2.0.0.zip"
+
+        spaces = service.dingtalk_spaces("dd-1")
+        wiki_space = next(
+            space for space in spaces["spaces"] if space["space_id"] == "ws-1"
+        )
+        assert wiki_space["space_type"] == "orgWikiSpace"
+        assert wiki_space["source_count"] == 1
+        assert wiki_space["root_source_id"] == source["id"]
+    finally:
+        store.close()
+
+
+def test_dingtalk_add_wiki_subfolder_accepts_lowercase_inspect_fields(tmp_path):
+    store, service, fake, _ = _service(tmp_path)
+    try:
+        added = service.dingtalk_add_sources(
+            "dd-1",
+            {
+                "items": [
+                    {
+                        "space_id": "ws-1",
+                        "folder_id": "wiki-sub",
+                        "folder_path": "项目管理/规范",
+                        "folder_name": "规范",
+                    }
+                ]
+            },
+        )
+        source = added["added"][0]
+        assert source["space_type"] == "orgWikiSpace"
+        assert source["root_folder_id"] == ""
+        assert source["folder_id"] == "wiki-sub"
+        assert source["folder_path"] == "项目管理/规范"
+        assert source["name"] == "示例知识库/项目管理/规范"
+
+        # 同一知识库节点的重复添加返回 duplicates，而不是报缺 folder_path。
+        again = service.dingtalk_add_sources(
+            "dd-1", {"items": [{"space_id": "ws-1", "folder_id": "wiki-sub"}]}
+        )
+        assert again["added"] == []
+        assert again["duplicates"] == [source["id"]]
+
+        # 知识库子目录没给 folder_path 时，用 inspect 返回的名称兜底（不强制失败）。
+        second = service.dingtalk_add_sources(
+            "dd-1", {"items": [{"space_id": "ws-1", "folder_id": "wiki-sub-2"}]}
+        )
+        assert second["added"][0]["folder_path"] == "规范文档"
+
+        # 文件节点不能当目录加入。
+        with pytest.raises(AppError) as info:
+            service.dingtalk_add_sources(
+                "dd-1", {"items": [{"space_id": "ws-1", "folder_id": "wiki-file"}]}
+            )
+        assert info.value.code == CODE_BAD_REQUEST
+        assert "不是文件夹" in info.value.message
+    finally:
+        store.close()
+
+
+def test_dingtalk_add_wiki_subfolder_accepts_drive_inspect_space_id(tmp_path):
+    """真实 drive +inspect 对知识库节点返回钉盘数字 spaceId，不能用它比较 workspaceId。"""
+    store, service, fake, _ = _service(tmp_path)
+    try:
+        fake.wiki_nodes["wiki-edge"] = {
+            "nodeId": "wiki-edge",
+            "name": "3000000003",
+            "nodeType": "folder",
+            "spaceId": "3000000004",
+        }
+        added = service.dingtalk_add_sources(
+            "dd-1",
+            {
+                "items": [
+                    {
+                        "space_id": "ws-1",
+                        "folder_id": "wiki-edge",
+                        "folder_path": "归档/示例项目",
+                        "folder_name": "示例项目",
+                    }
+                ]
+            },
+        )
+        source = added["added"][0]
+        assert source["space_type"] == "orgWikiSpace"
+        assert source["space_id"] == "ws-1"
+        assert source["folder_id"] == "wiki-edge"
+        assert source["folder_path"] == "归档/示例项目"
+        assert source["name"] == "示例知识库/归档/示例项目"
+        # 归属验证走 wiki node list，而不是拿 drive inspect 的钉盘 spaceId 比较。
+        assert any(
+            call["folder_id"] == "wiki-edge"
+            and call["space_id"] == "ws-1"
+            and call["space_type"] == "orgWikiSpace"
+            for call in fake.folder_calls
+        )
+    finally:
+        store.close()
+
+
+def test_dingtalk_folders_forwards_space_context(tmp_path):
+    store, service, fake, _ = _service(tmp_path)
+    try:
+        result = service.dingtalk_folders(
+            "dd-1", "", space_id="ws-1", space_type="orgWikiSpace"
+        )
+        assert result["space_id"] == "ws-1"
+        assert result["space_type"] == "orgWikiSpace"
+        assert fake.folder_calls == [
+            {
+                "account_id": "dd-1",
+                "folder_id": "",
+                "space_id": "ws-1",
+                "space_type": "orgWikiSpace",
+            }
+        ]
+    finally:
+        store.close()
+
+
+def test_dingtalk_wiki_config_export_import_preserves_space_type(tmp_path):
+    store, service, fake, _ = _service(tmp_path)
+    try:
+        service.dingtalk_add_sources(
+            "dd-1",
+            {
+                "items": [
+                    {"space_id": "ws-1", "scan_depth": 4},
+                    {
+                        "space_id": "ws-1",
+                        "folder_id": "wiki-sub",
+                        "folder_path": "项目管理",
+                    },
+                ]
+            },
+        )
+        exported = service.export_config(include_secrets=True)["text"]
+        payload = json.loads(exported)
+        root_source = next(item for item in payload["sources"] if item["folder_id"] == "")
+        assert root_source["space_type"] == "orgWikiSpace"
+        assert root_source["space_id"] == "ws-1"
+        assert root_source["root_folder_id"] == ""
+        assert root_source["folder_id"] == ""
+
+        preview = service.preview_config(exported)
+        assert preview["added"] == [] and preview["removed"] == []
+        assert preview["warnings"] == []
+
+        # 导入后仍能识别知识库空间类型并保持可读。
+        service.update_settings({"sources": []})
+        imported = service.import_config(exported, confirm=True)
+        assert imported["unlocked"] is True
+        imported_root = next(
+            row for row in imported["sources"] if row["folder_id"] == ""
+        )
+        assert imported_root["space_type"] == "orgWikiSpace"
+
+        # 未知空间类型应在解析配置阶段被拒绝。
+        bad = json.dumps(
+            {
+                "format": "apphub-config-v1",
+                "sources": [
+                    {
+                        "id": "bad-wiki",
+                        "name": "坏知识库源",
+                        "protocol": "dingtalk",
+                        "auth_id": "dd-1",
+                        "space_id": "ws-1",
+                        "space_type": "wikiSpace",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with pytest.raises(AppError) as info:
+            service.preview_config(bad)
+        assert info.value.code == CODE_CONFIG_INVALID
+    finally:
+        store.close()
+
+
+def test_dingtalk_update_settings_accepts_wiki_root_without_folder(tmp_path):
+    store, service, _fake, _ = _service(tmp_path)
+    try:
+        updated = service.update_settings(
+            {
+                "sources": [
+                    {
+                        "id": "wiki-src",
+                        "name": "知识库根",
+                        "protocol": "dingtalk",
+                        "auth_id": "dd-1",
+                        "space_id": "ws-1",
+                        "space_type": "myWikiSpace",
+                        "root_folder_id": "",
+                        "folder_id": "",
+                        "folder_path": "",
+                        "scan_depth": 3,
+                    }
+                ]
+            }
+        )
+        assert updated["unlocked"] is True
+        source = updated["sources"][0]
+        assert source["space_type"] == "myWikiSpace"
+        assert source["root_folder_id"] == ""
+        assert source["folder_id"] == ""
     finally:
         store.close()

@@ -27,13 +27,13 @@ class RepositoryStore:
         last_error = str(existing.get("last_error") or "") if existing else str(row.get("last_error") or "")
         self._store.execute(
             "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
-            "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+            "has_write, auth_id, space_id, space_type, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
             "enabled, last_ok_at, last_error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, protocol=excluded.protocol, "
             "is_public=excluded.is_public, read_token_ref=excluded.read_token_ref, "
             "write_token_ref=excluded.write_token_ref, has_write=excluded.has_write, enabled=excluded.enabled, "
-            "auth_id=excluded.auth_id, space_id=excluded.space_id, space_name=excluded.space_name, "
+            "auth_id=excluded.auth_id, space_id=excluded.space_id, space_type=excluded.space_type, space_name=excluded.space_name, "
             "root_folder_id=excluded.root_folder_id, folder_id=excluded.folder_id, "
             "folder_path=excluded.folder_path, scan_depth=excluded.scan_depth, "
             "updated_at=excluded.updated_at",
@@ -48,6 +48,7 @@ class RepositoryStore:
                 1 if row.get("has_write") else 0,
                 str(row.get("auth_id") or ""),
                 str(row.get("space_id") or ""),
+                str(row.get("space_type") or ""),
                 str(row.get("space_name") or ""),
                 str(row.get("root_folder_id") or ""),
                 str(row.get("folder_id") or ""),
@@ -72,7 +73,7 @@ class RepositoryStore:
             changed = [row["id"] for row in rows if row["id"] in previous and any(
                 row.get(key) != previous[row["id"]].get(key)
                 for key in (
-                    "url", "protocol", "auth_id", "space_id", "root_folder_id",
+                    "url", "protocol", "auth_id", "space_id", "space_type", "root_folder_id",
                     "folder_id", "folder_path", "scan_depth",
                 )
             )]
@@ -90,13 +91,13 @@ class RepositoryStore:
                 now = time.time()
                 conn.execute(
                     "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
-                    "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+                    "has_write, auth_id, space_id, space_type, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
                     "enabled, last_ok_at, last_error, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, protocol=excluded.protocol, "
                     "is_public=excluded.is_public, read_token_ref=excluded.read_token_ref, "
                     "write_token_ref=excluded.write_token_ref, has_write=excluded.has_write, enabled=excluded.enabled, "
-                    "auth_id=excluded.auth_id, space_id=excluded.space_id, space_name=excluded.space_name, "
+                    "auth_id=excluded.auth_id, space_id=excluded.space_id, space_type=excluded.space_type, space_name=excluded.space_name, "
                     "root_folder_id=excluded.root_folder_id, folder_id=excluded.folder_id, "
                     "folder_path=excluded.folder_path, scan_depth=excluded.scan_depth, "
                     "updated_at=excluded.updated_at",
@@ -111,6 +112,7 @@ class RepositoryStore:
                         1 if row.get("has_write") else 0,
                         str(row.get("auth_id") or ""),
                         str(row.get("space_id") or ""),
+                        str(row.get("space_type") or ""),
                         str(row.get("space_name") or ""),
                         str(row.get("root_folder_id") or ""),
                         str(row.get("folder_id") or ""),
@@ -134,9 +136,9 @@ class RepositoryStore:
             for row in rows:
                 conn.execute(
                     "INSERT INTO sources (id, name, url, protocol, is_public, read_token_ref, write_token_ref, "
-                    "has_write, auth_id, space_id, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
+                    "has_write, auth_id, space_id, space_type, space_name, root_folder_id, folder_id, folder_path, scan_depth, "
                     "enabled, last_ok_at, last_error, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         str(row["id"]),
                         str(row.get("name") or ""),
@@ -148,6 +150,7 @@ class RepositoryStore:
                         1 if row.get("has_write") else 0,
                         str(row.get("auth_id") or ""),
                         str(row.get("space_id") or ""),
+                        str(row.get("space_type") or ""),
                         str(row.get("space_name") or ""),
                         str(row.get("root_folder_id") or ""),
                         str(row.get("folder_id") or ""),

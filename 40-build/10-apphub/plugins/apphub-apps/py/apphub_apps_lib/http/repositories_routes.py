@@ -182,9 +182,20 @@ def build_repositories_router(repository_service) -> APIRouter:
         return envelope(data=call(repository_service.dingtalk_spaces, account_id))
 
     @router.get("/dingtalk/accounts/{account_id}/folders")
-    def list_dingtalk_folders(account_id: str, folder_id: str = "") -> dict:
+    def list_dingtalk_folders(
+        account_id: str,
+        folder_id: str = "",
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
         return envelope(
-            data=call(repository_service.dingtalk_folders, account_id, folder_id)
+            data=call(
+                repository_service.dingtalk_folders,
+                account_id,
+                folder_id,
+                space_id=space_id,
+                space_type=space_type,
+            )
         )
 
     @router.post("/dingtalk/accounts/{account_id}/spaces/add")

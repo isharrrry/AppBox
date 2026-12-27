@@ -46,6 +46,7 @@ from apphub_apps_lib.dingtalk.appitem import (
     human_size,
     parse_appitem_raw,
 )
+from apphub_apps_lib.dingtalk.space import is_wiki_space_type, normalize_space_type
 from apphub.application.shared.errors import (
     CODE_APP_INVALID,
     CODE_APP_NOT_FOUND,
@@ -976,13 +977,17 @@ class PublishingService:
             raise AppError(CODE_PUBLISH_FAILED, "钉钉集成未启用", field="source_id")
         auth_id = str(source.get("auth_id") or "").strip()
         space_id = str(source.get("space_id") or "").strip()
+        space_type = normalize_space_type(source.get("space_type"))
+        is_wiki = is_wiki_space_type(space_type)
         folder_id = str(
             source.get("folder_id") or source.get("root_folder_id") or ""
         ).strip()
-        if not auth_id or not folder_id:
+        # 知识库根目录没有 rootFolderId：workspaceId + 空 folder_id 是合法目标；
+        # 钉盘仍然必须有明确的目标文件夹。
+        if not auth_id or (is_wiki and not space_id) or (not is_wiki and not folder_id):
             raise AppError(
                 CODE_PUBLISH_FAILED,
-                "钉盘仓库源缺少钉钉授权或目标文件夹",
+                "钉盘仓库源缺少钉钉授权或目标文件夹/知识库空间",
                 field="source_id",
             )
         app_row = self._pstore.find_app(str(install.get("app_id") or "")) or {}
@@ -999,7 +1004,12 @@ class PublishingService:
         yml_name = f"{prefix}_{version}.yml"
 
         # 先列目标文件夹：同名 zip 一律拒绝覆盖；同名 yml 已存在则读取并合并更新。
-        listing = self._dingtalk.list_folder(auth_id, folder_id)
+        listing = self._dingtalk.list_folder(
+            auth_id,
+            folder_id,
+            space_id=space_id,
+            space_type=space_type,
+        )
         if listing.get("truncated"):
             raise AppError(
                 CODE_PUBLISH_FAILED,
@@ -1007,8 +1017,18 @@ class PublishingService:
                 field="source_id",
             )
         entries = listing.get("files") or []
+        def _is_file_entry(item: dict[str, Any]) -> bool:
+            # 目录里可能有与包同名、以 .zip/.yml 结尾的文件夹；同名冲突检查
+            # 只能针对文件，不能把文件夹当成已有包或 AppItem 描述。
+            return str(item.get("type") or "FILE").upper() != "FOLDER"
+
         existing_zip = next(
-            (item for item in entries if str(item.get("name") or "").lower() == zip_name.lower()),
+            (
+                item
+                for item in entries
+                if _is_file_entry(item)
+                and str(item.get("name") or "").lower() == zip_name.lower()
+            ),
             None,
         )
         if existing_zip is not None:
@@ -1022,7 +1042,8 @@ class PublishingService:
             (
                 item
                 for item in entries
-                if str(item.get("name") or "").lower() in yml_candidates
+                if _is_file_entry(item)
+                and str(item.get("name") or "").lower() in yml_candidates
             ),
             None,
         )
@@ -1079,20 +1100,27 @@ class PublishingService:
             folder_id=folder_id,
             space_id=space_id,
             remote_name=zip_name,
+            space_type=space_type,
         )
         zip_node_id = str(zip_result.get("node_id") or "")
         if not zip_node_id:
             # 上传回执没带 ID 时再列一次目录核对，绝不假设上传失败或成功。
             for _ in range(3):
                 time.sleep(0.5)
-                refreshed = self._dingtalk.list_folder(auth_id, folder_id)
+                refreshed = self._dingtalk.list_folder(
+                    auth_id,
+                    folder_id,
+                    space_id=space_id,
+                    space_type=space_type,
+                )
                 if refreshed.get("truncated"):
                     break
                 found = next(
                     (
                         item
                         for item in refreshed.get("files") or []
-                        if str(item.get("name") or "").lower() == zip_name.lower()
+                        if str(item.get("type") or "FILE").upper() != "FOLDER"
+                        and str(item.get("name") or "").lower() == zip_name.lower()
                     ),
                     None,
                 )
@@ -1115,16 +1143,29 @@ class PublishingService:
                 space_id=space_id,
                 remote_name=yml_name,
                 overwrite_node_id=existing_yml_node_id,
+                space_type=space_type,
             )
         except Exception as exc:  # noqa: BLE001 - yml 失败要尽力回滚刚上传的 zip
             rollback_note = "已回滚应用包"
             try:
-                self._dingtalk.delete_node(auth_id, zip_node_id)
+                self._dingtalk.delete_node(
+                    auth_id,
+                    zip_node_id,
+                    space_id=space_id,
+                    space_type=space_type,
+                )
             except Exception as rollback_exc:  # noqa: BLE001
                 rollback_note = f"回滚应用包失败：{rollback_exc}"
+            # 知识库覆盖同名节点依赖 dws drive +upload --node --workspace；
+            # 若该版本 dws 不支持，会在这里明确报错并回滚刚上传的 zip。
+            overwrite_hint = (
+                "（知识库同名 yml 覆盖使用 dws drive +upload --node --workspace）"
+                if is_wiki and existing_yml_node_id
+                else ""
+            )
             raise AppError(
                 CODE_PUBLISH_FAILED,
-                f"同名 AppItem yml 上传失败：{exc}；{rollback_note}",
+                f"同名 AppItem yml 上传失败{overwrite_hint}：{exc}；{rollback_note}",
                 field="source_id",
             ) from exc
 

@@ -31,11 +31,15 @@ class FakeClient:
         self.spaces: list[dict] = []
         self.inspect_results: dict[str, object] = {}
         self.folders: dict[str, list[dict]] = {}
+        self.wiki_folders: dict[str, list[dict]] = {}
+        self.wiki_calls: list[dict] = []
         self.downloads: dict[str, dict] = {}
         self.texts: dict[str, str] = {}
         self.upload_result: dict = {}
         self.upload_calls: list[dict] = []
         self.deleted: list[str] = []
+        self.deleted_calls: list[dict] = []
+        self.create_calls: list[dict] = []
         self.auth_calls = 0
         self.logout_calls: list[str] = []
 
@@ -71,6 +75,21 @@ class FakeClient:
             raise files
         return {"files": [dict(item) for item in (files or [])], "truncated": False, "pages": 1}
 
+    def list_wiki_folder(
+        self,
+        account_dir: Path,
+        workspace_id: str,
+        folder_id: str = "",
+        **kwargs,
+    ) -> dict:
+        self.wiki_calls.append(
+            {"workspace_id": workspace_id, "folder_id": folder_id, **kwargs}
+        )
+        files = self.wiki_folders.get(folder_id)
+        if isinstance(files, Exception):
+            raise files
+        return {"files": [dict(item) for item in (files or [])], "truncated": False, "pages": 1}
+
     def download_url(self, account_dir: Path, node_id: str) -> dict:
         return dict(self.downloads[node_id])
 
@@ -82,10 +101,12 @@ class FakeClient:
         return dict(self.upload_result)
 
     def create_folder(self, account_dir: Path, name: str, **kwargs) -> dict:
+        self.create_calls.append({"name": name, **kwargs})
         return {"node_id": "new-folder", "name": name, "size": 0, "raw": {}}
 
-    def delete_node(self, account_dir: Path, node_id: str) -> dict:
+    def delete_node(self, account_dir: Path, node_id: str, **kwargs) -> dict:
         self.deleted.append(node_id)
+        self.deleted_calls.append({"node_id": node_id, **kwargs})
         return {"ok": True}
 
     def logout(self, account_dir: Path) -> dict:
@@ -485,6 +506,149 @@ def test_list_spaces_probe_requires_folder_type(tmp_path):
     by_id = {item["space_id"]: item for item in result["spaces"]}
     assert by_id["s1"]["readable"] is False
     assert by_id["s2"]["readable"] is False
+
+
+def test_list_spaces_probes_wiki_root_without_root_folder_id(tmp_path):
+    client = FakeClient()
+    client.spaces = [
+        {
+            "space_id": "ws-ok",
+            "space_name": "示例知识库",
+            "space_type": "orgWikiSpace",
+            "root_folder_id": "",
+        },
+        {
+            "space_id": "ws-deny",
+            "space_name": "无权知识库",
+            "space_type": "orgWikiSpace",
+            "root_folder_id": "",
+        },
+    ]
+    client.wiki_folders = {"": []}
+    # 用 workspace_id 区分两个知识库：可访问的返回空目录，无权限的抛错。
+    original = client.list_wiki_folder
+
+    def fake_list_wiki_folder(account_dir, workspace_id, folder_id="", **kwargs):
+        if workspace_id == "ws-deny":
+            client.wiki_calls.append(
+                {"workspace_id": workspace_id, "folder_id": folder_id, **kwargs}
+            )
+            raise AppError(CODE_REPO_AUTH, "您没有权限访问该知识库")
+        return original(account_dir, workspace_id, folder_id, **kwargs)
+
+    client.list_wiki_folder = fake_list_wiki_folder  # type: ignore[method-assign]
+    service, _ = _make_service(tmp_path, client)
+    acc = tmp_path / "data" / "dingtalk" / "accounts" / "dd-1"
+    acc.mkdir(parents=True)
+    (acc / "meta.json").write_text(
+        json.dumps({"corp_id": "c", "user_id": "u", "user_name": "张三", "status": "active"}),
+        encoding="utf-8",
+    )
+    result = service.list_spaces("dd-1")
+    by_id = {item["space_id"]: item for item in result["spaces"]}
+    assert by_id["ws-ok"]["readable"] is True
+    assert by_id["ws-deny"]["readable"] is False
+    assert "权限" in by_id["ws-deny"]["error"]
+    assert all(call["folder_id"] == "" for call in client.wiki_calls)
+
+
+def test_scan_wiki_folder_tree_handles_lowercase_types_and_extension(tmp_path):
+    client = FakeClient()
+    client.wiki_folders = {
+        "": [
+            {"nodeId": "dir-1", "name": "项目管理", "nodeType": "folder"},
+            {
+                "nodeId": "zip-root",
+                "name": "DemoApp_1.2.3",
+                "nodeType": "file",
+                "extension": "zip",
+                "size": 100,
+            },
+        ],
+        "dir-1": [
+            {
+                "nodeId": "yml-sub",
+                "name": "SubApp_1.0.0",
+                "nodeType": "file",
+                "extension": "yml",
+                "size": 20,
+            }
+        ],
+    }
+    service, _ = _make_service(tmp_path, client)
+    acc = tmp_path / "data" / "dingtalk" / "accounts" / "dd-1"
+    acc.mkdir(parents=True)
+    (acc / "meta.json").write_text(
+        json.dumps({"corp_id": "c", "user_id": "u", "user_name": "张三", "status": "active"}),
+        encoding="utf-8",
+    )
+    scan = service.scan_folder_tree(
+        "dd-1",
+        "",
+        depth=2,
+        space_type="orgWikiSpace",
+        space_id="ws-project",
+    )
+    by_name = {item["rel_path"]: item for item in scan["files"]}
+    assert set(by_name) == {"DemoApp_1.2.3.zip", "项目管理/SubApp_1.0.0.yml"}
+    assert by_name["DemoApp_1.2.3.zip"]["folder_path"] == ""
+    assert by_name["项目管理/SubApp_1.0.0.yml"]["folder_path"] == "项目管理"
+    assert [call["folder_id"] for call in client.wiki_calls] == ["", "dir-1"]
+    assert all(call["workspace_id"] == "ws-project" for call in client.wiki_calls)
+
+    with pytest.raises(AppError) as info:
+        service.scan_folder_tree(
+            "dd-1", "", depth=2, space_type="orgWikiSpace", space_id=""
+        )
+    assert info.value.code == CODE_BAD_REQUEST
+
+
+def test_wiki_folders_uploads_and_deletes_forward_space_context(tmp_path):
+    client = FakeClient()
+    client.wiki_folders = {
+        "": [
+            {"nodeId": "dir-1", "name": "项目管理", "nodeType": "folder"},
+            {"nodeId": "file-1", "name": "说明", "nodeType": "file", "extension": "pdf"},
+        ]
+    }
+    client.upload_result = {"node_id": "uploaded-1", "name": "Demo_1.0.zip", "size": 3}
+    service, _ = _make_service(tmp_path, client)
+    acc = tmp_path / "data" / "dingtalk" / "accounts" / "dd-1"
+    acc.mkdir(parents=True)
+    (acc / "meta.json").write_text(
+        json.dumps({"corp_id": "c", "user_id": "u", "user_name": "张三", "status": "active"}),
+        encoding="utf-8",
+    )
+    folders = service.list_folders(
+        "dd-1", "", space_id="ws-project", space_type="orgWikiSpace"
+    )
+    assert folders["folders"] == [{"folder_id": "dir-1", "name": "项目管理"}]
+    assert folders["space_type"] == "orgWikiSpace"
+    assert client.wiki_calls[0]["workspace_id"] == "ws-project"
+    assert client.wiki_calls[0]["folder_id"] == ""
+
+    local = tmp_path / "Demo_1.0.zip"
+    local.write_bytes(b"zip")
+    uploaded = service.upload_file(
+        "dd-1",
+        local,
+        space_id="ws-project",
+        remote_name="Demo_1.0.zip",
+        space_type="orgWikiSpace",
+    )
+    assert uploaded["node_id"] == "uploaded-1"
+    assert client.upload_calls[0]["space_type"] == "orgWikiSpace"
+    assert client.upload_calls[0]["space_id"] == "ws-project"
+
+    service.create_folder(
+        "dd-1", "归档", folder_id="dir-1", space_id="ws-project", space_type="orgWikiSpace"
+    )
+    assert client.create_calls[0]["space_type"] == "orgWikiSpace"
+    service.delete_node(
+        "dd-1", "uploaded-1", space_id="ws-project", space_type="orgWikiSpace"
+    )
+    assert client.deleted_calls[0]["space_type"] == "orgWikiSpace"
+    assert client.deleted_calls[0]["space_id"] == "ws-project"
 
 
 class _RawRunner:

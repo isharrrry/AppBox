@@ -17,6 +17,11 @@ from urllib.parse import urlsplit
 from apphub.application.shared.urls import http_origin
 
 from apphub_apps_lib.apps.usecase import AppService
+from apphub_apps_lib.dingtalk.space import (
+    is_known_space_type,
+    is_wiki_space_type,
+    normalize_space_type,
+)
 from apphub_apps_lib.repositories import client as repository_client
 from apphub_apps_lib.repositories.model import (
     catalog_icon,
@@ -80,12 +85,20 @@ class RepositoryService:
     def _readable(self, source: dict) -> bool:
         protocol = str(source.get("protocol") or "appbox").strip().lower()
         if protocol == "dingtalk":
-            return bool(
-                source.get("enabled")
-                and str(source.get("auth_id") or "").strip()
-                and str(source.get("space_id") or source.get("root_folder_id") or "").strip()
-                and str(source.get("folder_id") or source.get("root_folder_id") or "").strip()
-            )
+            if not source.get("enabled"):
+                return False
+            auth_id = str(source.get("auth_id") or "").strip()
+            if not auth_id:
+                return False
+            space_id = str(source.get("space_id") or "").strip()
+            space_type = normalize_space_type(source.get("space_type"))
+            if is_wiki_space_type(space_type):
+                # 知识库根目录可能没有 rootFolderId：只要绑定了 workspaceId 就可读，
+                # 空 folder_id 表示从知识库根目录开始扫描。
+                return bool(space_id)
+            root_folder = str(source.get("root_folder_id") or "").strip()
+            folder_id = str(source.get("folder_id") or "").strip()
+            return bool((space_id or root_folder) and (folder_id or root_folder))
         return bool(source.get("enabled") and (
             source.get("is_public") or self._source_token(source).strip() or self._default_token().strip()
         ))
@@ -201,71 +214,76 @@ class RepositoryService:
                     raw.get("enabled", existing.get("enabled") if existing else True)
                 )
                 auth_id = space_id = space_name = ""
+                space_type = ""
                 root_folder_id = folder_id = folder_path = ""
                 scan_depth = 3
                 if protocol == "dingtalk":
-                    auth_id = str(
-                        raw.get("auth_id")
-                        or (existing.get("auth_id") if existing else "")
-                        or ""
-                    ).strip()
-                    space_id = str(
-                        raw.get("space_id")
-                        or (existing.get("space_id") if existing else "")
-                        or ""
-                    ).strip()
-                    space_name = str(
-                        raw.get("space_name")
-                        or (existing.get("space_name") if existing else "")
-                        or ""
-                    ).strip()
-                    root_folder_id = str(
-                        raw.get("root_folder_id")
-                        or (existing.get("root_folder_id") if existing else "")
-                        or ""
-                    ).strip()
-                    folder_id = str(
-                        raw.get("folder_id")
-                        or (existing.get("folder_id") if existing else "")
-                        or ""
-                    ).strip()
-                    folder_path = str(
-                        raw.get("folder_path")
-                        or (existing.get("folder_path") if existing else "")
-                        or ""
-                    ).strip()
+                    def pick(key: str) -> str:
+                        """显式给键就按给定值（允许清空），没给键才沿用旧值。"""
+
+                        if key in raw and raw.get(key) is not None:
+                            return str(raw.get(key) or "").strip()
+                        return str(existing.get(key) or "").strip() if existing else ""
+
+                    auth_id = pick("auth_id")
+                    space_type = normalize_space_type(pick("space_type"))
+                    if not is_known_space_type(space_type):
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            f"源 {source_id} 的空间类型不支持：{space_type}",
+                            field="space_type",
+                        )
+                    is_wiki = is_wiki_space_type(space_type)
+                    space_id = pick("space_id")
+                    space_name = pick("space_name")
+                    root_folder_id = pick("root_folder_id")
+                    folder_id = pick("folder_id")
+                    folder_path = pick("folder_path")
                     if not auth_id:
                         raise AppError(
                             CODE_BAD_REQUEST,
                             f"源 {source_id} 缺少钉钉授权 auth_id",
                             field="auth_id",
                         )
-                    if not (space_id or root_folder_id):
-                        raise AppError(
-                            CODE_BAD_REQUEST,
-                            f"源 {source_id} 缺少钉盘空间 space_id / root_folder_id",
-                            field="space_id",
-                        )
-                    if not root_folder_id:
-                        root_folder_id = folder_id
-                    if not folder_id:
-                        folder_id = root_folder_id
-                    if not folder_id:
-                        raise AppError(
-                            CODE_BAD_REQUEST,
-                            f"源 {source_id} 缺少钉盘文件夹 folder_id",
-                            field="folder_id",
-                        )
-                    if (
-                        folder_id != root_folder_id
-                        and not folder_path
-                        and (existing is None or str(existing.get("folder_id") or "") != folder_id)
-                    ):
-                        raise AppError(
-                            CODE_BAD_REQUEST,
-                            f"源 {source_id} 选择了子目录但缺少从空间根开始的 folder_path",
-                            field="folder_path",
-                        )
+                    if is_wiki:
+                        # 知识库没有稳定的空间根节点 ID：workspaceId 即唯一必需定位，
+                        # root_folder_id / folder_id 都允许为空（空=从库根扫描）。
+                        if not space_id:
+                            raise AppError(
+                                CODE_BAD_REQUEST,
+                                f"源 {source_id} 的知识库源缺少 space_id（workspaceId）",
+                                field="space_id",
+                            )
+                        # 注意：即使接口将来返回 rootNodeId/rootFolderId，也不能用
+                        # root_folder_id 回填空 folder_id——知识库根必须通过
+                        # “不传 --folder”表达，回填后会被当成根节点文件夹。
+                    else:
+                        if not (space_id or root_folder_id):
+                            raise AppError(
+                                CODE_BAD_REQUEST,
+                                f"源 {source_id} 缺少钉盘空间 space_id / root_folder_id",
+                                field="space_id",
+                            )
+                        if not root_folder_id:
+                            root_folder_id = folder_id
+                        if not folder_id:
+                            folder_id = root_folder_id
+                        if not folder_id:
+                            raise AppError(
+                                CODE_BAD_REQUEST,
+                                f"源 {source_id} 缺少钉盘文件夹 folder_id",
+                                field="folder_id",
+                            )
+                        if (
+                            folder_id != root_folder_id
+                            and not folder_path
+                            and (existing is None or str(existing.get("folder_id") or "") != folder_id)
+                        ):
+                            raise AppError(
+                                CODE_BAD_REQUEST,
+                                f"源 {source_id} 选择了子目录但缺少从空间根开始的 folder_path",
+                                field="folder_path",
+                            )
                     if self._dingtalk is not None:
                         self._dingtalk.get_account_meta(auth_id)
                     scan_depth = self._parse_scan_depth(
@@ -343,6 +361,7 @@ class RepositoryService:
                         "has_write": has_write,
                         "auth_id": auth_id,
                         "space_id": space_id,
+                        "space_type": space_type,
                         "space_name": space_name,
                         "root_folder_id": root_folder_id,
                         "folder_id": folder_id,
@@ -528,12 +547,21 @@ class RepositoryService:
                     field="dingtalk",
                 )
             auth_id = str(source.get("auth_id") or "").strip()
-            start_folder = str(
-                source.get("folder_id") or source.get("root_folder_id") or ""
-            ).strip()
+            if is_wiki_space_type(source.get("space_type")):
+                # 知识库根：folder_id 为空就表示列库根（不传 --folder），
+                # 不能拿 root_folder_id 兜底（未来接口若给根节点 ID 会破坏语义）。
+                start_folder = str(source.get("folder_id") or "").strip()
+            else:
+                start_folder = str(
+                    source.get("folder_id") or source.get("root_folder_id") or ""
+                ).strip()
             depth = int(source.get("scan_depth") or 3)
             scanned = self._dingtalk.collect_source_items(
-                auth_id, start_folder, depth=depth
+                auth_id,
+                start_folder,
+                depth=depth,
+                space_type=str(source.get("space_type") or ""),
+                space_id=str(source.get("space_id") or ""),
             )
             if scanned.get("truncated"):
                 raise AppError(
@@ -744,6 +772,7 @@ class RepositoryService:
                     {
                         "auth_id": str(row.get("auth_id") or ""),
                         "space_id": str(row.get("space_id") or ""),
+                        "space_type": str(row.get("space_type") or ""),
                         "space_name": str(row.get("space_name") or ""),
                         "root_folder_id": str(row.get("root_folder_id") or ""),
                         "folder_id": str(row.get("folder_id") or ""),
@@ -788,6 +817,7 @@ class RepositoryService:
                     "is_public": bool(existing.get("is_public")),
                     "auth_id": str(existing.get("auth_id") or ""),
                     "space_id": str(existing.get("space_id") or ""),
+                    "space_type": normalize_space_type(existing.get("space_type")),
                     "root_folder_id": str(existing.get("root_folder_id") or ""),
                     "folder_id": str(existing.get("folder_id") or ""),
                     "folder_path": str(existing.get("folder_path") or ""),
@@ -801,6 +831,7 @@ class RepositoryService:
                     "is_public": bool(item["is_public"]),
                     "auth_id": str(item.get("auth_id") or ""),
                     "space_id": str(item.get("space_id") or ""),
+                    "space_type": normalize_space_type(item.get("space_type")),
                     "root_folder_id": str(item.get("root_folder_id") or ""),
                     "folder_id": str(item.get("folder_id") or ""),
                     "folder_path": str(item.get("folder_path") or ""),
@@ -973,6 +1004,7 @@ class RepositoryService:
                     "has_write": has_write,
                     "auth_id": str(item.get("auth_id") or ""),
                     "space_id": str(item.get("space_id") or ""),
+                    "space_type": normalize_space_type(item.get("space_type")),
                     "space_name": str(item.get("space_name") or ""),
                     "root_folder_id": str(item.get("root_folder_id") or ""),
                     "folder_id": str(item.get("folder_id") or ""),
@@ -1311,6 +1343,7 @@ class RepositoryService:
         sources = self._repo.list_sources()
         for space in result.get("spaces") or []:
             space_id = str(space.get("space_id") or "")
+            space_is_wiki = is_wiki_space_type(space.get("space_type"))
             root_id = str(space.get("root_folder_id") or "")
             matched = [
                 row
@@ -1318,6 +1351,8 @@ class RepositoryService:
                 if str(row.get("protocol") or "") == "dingtalk"
                 and str(row.get("auth_id") or "") == account_id
                 and str(row.get("space_id") or "") == space_id
+                # 旧数据的 space_type='' 按钉盘处理；用“是否知识库”比较可兼容历史行。
+                and is_wiki_space_type(row.get("space_type")) == space_is_wiki
             ]
             space["source_count"] = len(matched)
             roots = [
@@ -1328,8 +1363,20 @@ class RepositoryService:
             space["root_source_id"] = roots[0] if roots else ""
         return result
 
-    def dingtalk_folders(self, account_id: str, folder_id: str) -> dict:
-        return self._require_dingtalk().list_folders(account_id, folder_id)
+    def dingtalk_folders(
+        self,
+        account_id: str,
+        folder_id: str,
+        *,
+        space_id: str = "",
+        space_type: str = "",
+    ) -> dict:
+        return self._require_dingtalk().list_folders(
+            account_id,
+            folder_id,
+            space_id=space_id,
+            space_type=space_type,
+        )
 
     @staticmethod
     def _generate_dingtalk_source_id(
@@ -1381,7 +1428,7 @@ class RepositoryService:
             if space is None:
                 raise AppError(
                     CODE_NOT_FOUND,
-                    f"钉盘空间不存在或当前授权不可见：{space_id}",
+                    f"钉盘空间/知识库不存在或当前授权不可见：{space_id}",
                     field="space_id",
                 )
             if not space.get("readable"):
@@ -1391,36 +1438,83 @@ class RepositoryService:
                     f"{space.get('error') or '无权限'}",
                     field="space_id",
                 )
+            space_type = normalize_space_type(space.get("space_type") or raw.get("space_type"))
+            is_wiki = is_wiki_space_type(space_type)
             root_folder_id = str(space.get("root_folder_id") or "")
             space_name = str(space.get("space_name") or space_id)
-            folder_id = str(raw.get("folder_id") or "").strip() or root_folder_id
+            folder_id = str(raw.get("folder_id") or "").strip()
+            if not is_wiki and not folder_id:
+                # 钉盘空间根有明确 rootFolderId；知识库根没有，空 folder_id 本身就是库根。
+                folder_id = root_folder_id
             folder_path = str(raw.get("folder_path") or "").strip().strip("/")
             folder_path_given = bool(folder_path)
             folder_name = str(raw.get("folder_name") or "").strip()
-            if not root_folder_id and not folder_id:
+            if is_wiki:
+                if not space_id:
+                    raise AppError(
+                        CODE_BAD_REQUEST,
+                        f"知识库空间缺少 workspaceId：{space_name}",
+                        field="space_id",
+                    )
+            elif not root_folder_id and not folder_id:
                 raise AppError(
                     CODE_BAD_REQUEST,
                     f"钉盘空间缺少根目录 ID：{space_name}",
                     field="folder_id",
                 )
-            if folder_id != root_folder_id:
+            # 知识库的 root_folder_id 可能为空：只有选择子目录节点时才 inspect；
+            # 如果服务端给了 rootFolderId 且与 folder_id 相同，也视为库根。
+            needs_inspect = bool(folder_id) and (
+                (is_wiki and not (root_folder_id and folder_id == root_folder_id))
+                or (not is_wiki and folder_id != root_folder_id)
+            )
+            if needs_inspect:
                 info = service.inspect_node(account["id"], folder_id)
-                info_space = str(info.get("spaceId") or "").strip()
-                if info_space and space_id and info_space != space_id:
-                    raise AppError(
-                        CODE_BAD_REQUEST,
-                        "所选目录不属于该钉盘空间",
-                        field="folder_id",
-                    )
-                info_type = str(info.get("type") or "").upper()
-                info_id = str(info.get("fileId") or info.get("nodeId") or "").strip()
+                if not is_wiki:
+                    # 钉盘节点的 spaceId 可直接与所选空间比较；知识库节点的
+                    # drive +inspect 返回的是钉盘侧数字 spaceId（不是 workspaceId），
+                    # 不能拿来比较，下面改用 wiki node list 验证归属。
+                    info_space = str(
+                        info.get("spaceId")
+                        or info.get("workspaceId")
+                        or info.get("ws")
+                        or ""
+                    ).strip()
+                    if info_space and space_id and info_space != space_id:
+                        raise AppError(
+                            CODE_BAD_REQUEST,
+                            "所选目录不属于该钉盘空间或知识库",
+                            field="folder_id",
+                        )
+                # wiki inspect 返回小写 nodeType（folder/file），可能没有大写 type。
+                info_type = str(
+                    info.get("nodeType") or info.get("type") or ""
+                ).strip().upper()
+                info_id = str(
+                    info.get("fileId")
+                    or info.get("nodeId")
+                    or info.get("dentryUuid")
+                    or ""
+                ).strip()
                 if info_type != "FOLDER" or (info_id and info_id != folder_id):
                     raise AppError(
                         CODE_BAD_REQUEST,
                         "所选节点不是文件夹或无法确认目录信息",
                         field="folder_id",
                     )
-                folder_name = folder_name or str(info.get("name") or "")
+                if is_wiki:
+                    # 用 wiki node list --workspace <id> --folder <nodeId> 验证节点
+                    # 确实属于当前知识库且可读；空目录返回空列表也算通过。
+                    service.list_folders(
+                        account["id"],
+                        folder_id,
+                        space_id=space_id,
+                        space_type=space_type,
+                    )
+                # wiki 的 drive +inspect 名称可能是钉盘数字名，仅在调用方没给名称时兜底；
+                # 正常路径应优先使用前端传入的 folder_name / folder_path。
+                if not folder_name:
+                    folder_name = str(info.get("name") or "")
                 if not folder_path:
                     folder_path = folder_name
             duplicate = next(
@@ -1430,15 +1524,22 @@ class RepositoryService:
                     if str(row.get("protocol") or "") == "dingtalk"
                     and str(row.get("auth_id") or "") == account["id"]
                     and str(row.get("space_id") or "") == space_id
-                    and str(row.get("folder_id") or row.get("root_folder_id") or "")
-                    == folder_id
+                    and is_wiki_space_type(row.get("space_type")) == is_wiki
+                    and (
+                        str(row.get("folder_id") or "").strip()
+                        if is_wiki
+                        else str(row.get("folder_id") or row.get("root_folder_id") or "").strip()
+                    )
+                    == (folder_id if is_wiki else (folder_id or root_folder_id))
                 ),
                 None,
             )
             if duplicate is not None:
                 duplicates.append(str(duplicate["id"]))
                 continue
-            if folder_id != root_folder_id and not folder_path_given:
+            # 钉盘子目录必须显式给完整 folder_path（展示/定位一致）；
+            # 知识库根节点没有 rootFolderId，允许只凭 workspaceId 或节点自带的名称降级。
+            if not is_wiki and folder_id != root_folder_id and not folder_path_given:
                 raise AppError(
                     CODE_BAD_REQUEST,
                     f"新增子目录仓库源需要提供从空间根开始的 folder_path：{folder_name or folder_id}",
@@ -1464,6 +1565,7 @@ class RepositoryService:
                 "has_write": 0,
                 "auth_id": account["id"],
                 "space_id": space_id,
+                "space_type": space_type,
                 "space_name": space_name,
                 "root_folder_id": root_folder_id,
                 "folder_id": folder_id,
@@ -1488,8 +1590,20 @@ class RepositoryService:
                         if str(existing.get("protocol") or "") == "dingtalk"
                         and str(existing.get("auth_id") or "") == row["auth_id"]
                         and str(existing.get("space_id") or "") == row["space_id"]
-                        and str(existing.get("folder_id") or existing.get("root_folder_id") or "")
-                        == row["folder_id"]
+                        and is_wiki_space_type(existing.get("space_type"))
+                        == is_wiki_space_type(row.get("space_type"))
+                        and (
+                            str(existing.get("folder_id") or "").strip()
+                            if is_wiki_space_type(existing.get("space_type"))
+                            else str(
+                                existing.get("folder_id") or existing.get("root_folder_id") or ""
+                            ).strip()
+                        )
+                        == (
+                            str(row.get("folder_id") or "").strip()
+                            if is_wiki_space_type(row.get("space_type"))
+                            else str(row.get("folder_id") or row.get("root_folder_id") or "").strip()
+                        )
                     ),
                     None,
                 )

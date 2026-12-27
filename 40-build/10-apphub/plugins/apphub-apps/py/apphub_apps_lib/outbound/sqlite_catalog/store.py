@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS sources (
   has_write INTEGER NOT NULL DEFAULT 0,
   auth_id TEXT NOT NULL DEFAULT '',             -- dingtalk：钉钉授权账号 ID
   space_id TEXT NOT NULL DEFAULT '',            -- dingtalk：钉盘空间 ID
+  space_type TEXT NOT NULL DEFAULT '',          -- dingtalk：空间类型（mySpace/orgSpace/myWikiSpace/orgWikiSpace；空=旧数据按钉盘）
   space_name TEXT NOT NULL DEFAULT '',          -- dingtalk：空间显示名
   root_folder_id TEXT NOT NULL DEFAULT '',      -- dingtalk：空间根目录 nodeId
   folder_id TEXT NOT NULL DEFAULT '',           -- dingtalk：仓库源根目录 nodeId（空=空间根）
@@ -233,6 +234,7 @@ class SqliteStore:
             for column, ddl in (
                 ("auth_id", "TEXT NOT NULL DEFAULT ''"),
                 ("space_id", "TEXT NOT NULL DEFAULT ''"),
+                ("space_type", "TEXT NOT NULL DEFAULT ''"),
                 ("space_name", "TEXT NOT NULL DEFAULT ''"),
                 ("root_folder_id", "TEXT NOT NULL DEFAULT ''"),
                 ("folder_id", "TEXT NOT NULL DEFAULT ''"),
